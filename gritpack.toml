@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/regex"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Regular expressions in linear time: compile once, then match, find, replace and split text without backtracking."
+keywords = ["oberon", "oberon-07z", "regex", "regular-expression", "text"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/stdlib" = "^1.0.0"

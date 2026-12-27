@@ -1,0 +1,329 @@
+MODULE Model;
+IMPORT Text;
+
+(* A second matcher, written only to be compared with the library. It uses none of the library's code.
+   It tries one possibility after another and goes back when one fails, so it is easy to check by eye
+   and takes exponential time on some patterns. The tests keep patterns and texts short, and it gives
+   up after MaxSteps. The pattern must be valid. *)
+
+CONST
+  MaxGroups* = 64;
+  MaxNodes = 600; MaxFrames = 4000; MaxSteps = 3000000;
+  (* Nodes. *)
+  Char = 1; Dot = 2; Set = 3; Class = 4; Caret = 5; Dollar = 6; Word = 7; NoWord = 8;
+  Sequence = 9; Choice = 10; Group = 11; Loop = 12;
+  (* What remains to be done after a node. *)
+  Done = 0; Rest = 1; Close = 2; Again = 3;
+
+TYPE
+  Names* = ARRAY MaxGroups + 1 OF STRING;
+  Spans = ARRAY MaxGroups + 1 OF INTEGER;
+  Node = RECORD kind, value, first, next, min, max: INTEGER; lazy: BOOLEAN END;
+  Frame = RECORD kind, node, count, start, next: INTEGER END;
+
+PROCEDURE Digit(c: CHAR): BOOLEAN;
+RETURN (c >= "0") & (c <= "9")
+END Digit;
+
+PROCEDURE Wordy(c: CHAR): BOOLEAN;
+RETURN Digit(c) OR (c = "_") OR (c >= "a") & (c <= "z") OR (c >= "A") & (c <= "Z")
+END Wordy;
+
+(* Is c in the set written with a backslash and this letter? *)
+PROCEDURE InSet(letter, c: CHAR): BOOLEAN;
+VAR yes: BOOLEAN;
+BEGIN
+  CASE letter OF
+    "d": yes := Digit(c)
+  | "D": yes := ~Digit(c)
+  | "w": yes := Wordy(c)
+  | "W": yes := ~Wordy(c)
+  | "s": yes := (c = " ") OR (ORD(c) >= 9) & (ORD(c) <= 13)
+  | "S": yes := ~((c = " ") OR (ORD(c) >= 9) & (ORD(c) <= 13))
+  END;
+  RETURN yes
+END InSet;
+
+PROCEDURE IsSet(c: CHAR): BOOLEAN;
+RETURN (c = "d") OR (c = "D") OR (c = "w") OR (c = "W") OR (c = "s") OR (c = "S")
+END IsSet;
+
+(* The scalar that a backslash and this letter stand for. *)
+PROCEDURE Meant(c: CHAR): CHAR;
+BEGIN
+  IF c = "n" THEN c := "\n" ELSIF c = "r" THEN c := "\r" ELSIF c = "t" THEN c := "\t" END;
+  RETURN c
+END Meant;
+
+(* The other case of an ASCII letter, or c itself. *)
+PROCEDURE Other(c: CHAR): CHAR;
+BEGIN
+  IF (c >= "a") & (c <= "z") THEN c := CHR(ORD(c) - 32) ELSIF (c >= "A") & (c <= "Z") THEN c := CHR(ORD(c) + 32) END;
+  RETURN c
+END Other;
+
+(* Everything the library should say about the pattern and the text, in the format of Cases.ob:
+   whole¦matches¦replaced¦pieces¦. With is the replacement. Names gets the name of each group, or "".
+   FALSE when there are too many possibilities to try. *)
+PROCEDURE Answer*(pattern, text, with: STRING; anyCase, lines: BOOLEAN;
+                  VAR answer: STRING; VAR groups: INTEGER; VAR names: Names): BOOLEAN;
+VAR
+  node: ARRAY MaxNodes OF Node; frame: ARRAY MaxFrames OF Frame;
+  first, last: Spans;          (* where each group matched, or -1 *)
+  used, top, steps, p, root, end, from, copied, field, g: INTEGER;
+  whole, tired, found, begun: BOOLEAN; all, replaced, pieces: STRING;
+
+  PROCEDURE New(kind, value: INTEGER): INTEGER;
+  BEGIN
+    ASSERT(used < MaxNodes); INC(used); node[used - 1].kind := kind; node[used - 1].value := value;
+    RETURN used - 1
+  END New;
+
+  PROCEDURE Ahead(c: CHAR): BOOLEAN;
+  VAR yes: BOOLEAN;
+  BEGIN
+    yes := FALSE; IF p < LEN(pattern) THEN yes := pattern[p] = c END;
+    RETURN yes
+  END Ahead;
+
+  PROCEDURE Take(c: CHAR): BOOLEAN;
+  VAR yes: BOOLEAN;
+  BEGIN
+    yes := Ahead(c); IF yes THEN INC(p) END;
+    RETURN yes
+  END Take;
+
+  (* Read the class that opens at q, as far as end, and say whether it lists c. The ^ is left to the caller. *)
+  PROCEDURE Lists(q: INTEGER; c: CHAR; VAR end: INTEGER): BOOLEAN;
+  VAR yes, start: BOOLEAN; low, high: CHAR;
+  BEGIN
+    INC(q); IF pattern[q] = "^" THEN INC(q) END;
+    yes := FALSE; start := TRUE;
+    WHILE start OR (pattern[q] # "]") DO
+      start := FALSE;
+      IF (pattern[q] = "\\") & IsSet(pattern[q + 1]) THEN
+        IF InSet(pattern[q + 1], c) THEN yes := TRUE END; q := q + 2
+      ELSE
+        IF pattern[q] = "\\" THEN INC(q); low := Meant(pattern[q]) ELSE low := pattern[q] END;
+        INC(q); high := low;
+        IF (pattern[q] = "-") & (pattern[q + 1] # "]") THEN
+          INC(q);
+          IF pattern[q] = "\\" THEN INC(q); high := Meant(pattern[q]) ELSE high := pattern[q] END;
+          INC(q)
+        END;
+        IF (c >= low) & (c <= high) THEN yes := TRUE END
+      END
+    END;
+    end := q + 1;
+    RETURN yes
+  END Lists;
+
+  PROCEDURE Number(): INTEGER;
+  VAR value: INTEGER;
+  BEGIN
+    value := 0;
+    WHILE Digit(pattern[p]) DO value := 10 * value + ORD(pattern[p]) - 48; INC(p) END;
+    RETURN value
+  END Number;
+
+  (* Read up to a closing parenthesis or the end. *)
+  PROCEDURE Parse(): INTEGER;
+  VAR choice, branch, lastBranch, item, lastItem, repeat, group, start: INTEGER; c: CHAR; b: BOOLEAN;
+  BEGIN
+    choice := New(Choice, 0); lastBranch := 0;
+    REPEAT
+      branch := New(Sequence, 0); lastItem := 0;
+      IF lastBranch = 0 THEN node[choice].first := branch ELSE node[lastBranch].next := branch END;
+      lastBranch := branch;
+      WHILE (p < LEN(pattern)) & ~Ahead("|") & ~Ahead(")") DO
+        c := pattern[p]; INC(p);
+        IF c = "(" THEN
+          IF Ahead("?") & (pattern[p + 1] = ":") THEN p := p + 2; item := Parse()
+          ELSE
+            INC(groups); group := groups; names[group] := "";
+            IF Take("?") THEN
+              ASSERT(Take("<")); start := p;
+              WHILE ~Ahead(">") DO INC(p) END;
+              ASSERT(Text.Substr(pattern, start, p - start, names[group])); INC(p)
+            END;
+            item := New(Group, group); start := Parse(); node[item].first := start
+          END;
+          ASSERT(Take(")"))
+        ELSIF c = "[" THEN item := New(Class, p - 1); b := Lists(p - 1, "a", p)
+        ELSIF c = "." THEN item := New(Dot, 0)
+        ELSIF c = "^" THEN item := New(Caret, 0)
+        ELSIF c = "$" THEN item := New(Dollar, 0)
+        ELSIF c = "\\" THEN
+          c := pattern[p]; INC(p);
+          IF c = "b" THEN item := New(Word, 0) ELSIF c = "B" THEN item := New(NoWord, 0)
+          ELSIF IsSet(c) THEN item := New(Set, ORD(c)) ELSE item := New(Char, ORD(Meant(c))) END
+        ELSE item := New(Char, ORD(c)) END;
+        IF Ahead("*") OR Ahead("+") OR Ahead("?") OR Ahead("{") THEN
+          repeat := New(Loop, 0); node[repeat].first := item; item := repeat;
+          c := pattern[p]; INC(p); node[item].max := -1;
+          IF c = "+" THEN node[item].min := 1 ELSIF c = "?" THEN node[item].max := 1
+          ELSIF c = "{" THEN
+            node[item].min := Number(); node[item].max := node[item].min;
+            IF Take(",") THEN IF Ahead("}") THEN node[item].max := -1 ELSE node[item].max := Number() END END;
+            ASSERT(Take("}"))
+          END;
+          node[item].lazy := Take("?")
+        END;
+        IF lastItem = 0 THEN node[branch].first := item ELSE node[lastItem].next := item END;
+        lastItem := item
+      END
+    UNTIL ~Take("|");
+    RETURN choice
+  END Parse;
+
+  PROCEDURE WordAt(i: INTEGER): BOOLEAN;
+  VAR yes: BOOLEAN;
+  BEGIN
+    yes := FALSE; IF (i >= 0) & (i < LEN(text)) THEN yes := Wordy(text[i]) END;
+    RETURN yes
+  END WordAt;
+
+  (* Does a node that consumes one scalar take c? *)
+  PROCEDURE Takes(x: INTEGER; c: CHAR): BOOLEAN;
+  VAR yes: BOOLEAN; end: INTEGER;
+  BEGIN
+    IF node[x].kind = Dot THEN yes := c # "\n"
+    ELSIF node[x].kind = Set THEN yes := InSet(CHR(node[x].value), c)
+    ELSIF node[x].kind = Char THEN
+      yes := ORD(c) = node[x].value; IF anyCase & ~yes THEN yes := ORD(Other(c)) = node[x].value END
+    ELSE
+      yes := Lists(node[x].value, c, end); IF anyCase & ~yes THEN yes := Lists(node[x].value, Other(c), end) END;
+      IF pattern[node[x].value + 1] = "^" THEN yes := ~yes END
+    END;
+    RETURN yes
+  END Takes;
+
+  (* Does this node hold at i, without consuming anything? *)
+  PROCEDURE Holds(kind, i: INTEGER): BOOLEAN;
+  VAR yes: BOOLEAN;
+  BEGIN
+    IF kind = Caret THEN yes := i = 0; IF lines & (i > 0) THEN yes := text[i - 1] = "\n" END
+    ELSIF kind = Dollar THEN yes := i = LEN(text); IF lines & (i < LEN(text)) THEN yes := text[i] = "\n" END
+    ELSE yes := (WordAt(i - 1) # WordAt(i)) = (kind = Word) END;
+    RETURN yes
+  END Holds;
+
+  PROCEDURE Push(kind, x, count, start, next: INTEGER): INTEGER;
+  BEGIN
+    IF top = MaxFrames THEN tired := TRUE; DEC(top) END;
+    frame[top].kind := kind; frame[top].node := x; frame[top].count := count; frame[top].start := start;
+    frame[top].next := next; INC(top);
+    RETURN top - 1
+  END Push;
+
+  (* Match node x at i and then all that waits in frame k. When x is 0, only what waits. *)
+  PROCEDURE Try(x, i, k: INTEGER): BOOLEAN;
+  VAR ok: BOOLEAN; kind, kept, loop, count, after, oldFirst, oldLast, y: INTEGER; f: Frame;
+  BEGIN
+    INC(steps); IF steps > MaxSteps THEN tired := TRUE END;
+    kept := top; ok := FALSE; loop := 0; count := 0; after := k;
+    IF tired THEN (* give up *)
+    ELSIF x = 0 THEN
+      f := frame[k]; after := f.next;
+      IF f.kind = Done THEN ok := ~whole OR (i = LEN(text)); IF ok THEN end := i END
+      ELSIF f.kind = Rest THEN
+        IF f.node = 0 THEN ok := Try(0, i, after) ELSE ok := Try(f.node, i, Push(Rest, node[f.node].next, 0, 0, after)) END
+      ELSIF f.kind = Close THEN
+        oldFirst := first[f.node]; oldLast := last[f.node]; first[f.node] := f.start; last[f.node] := i;
+        ok := Try(0, i, after);
+        IF ~ok THEN first[f.node] := oldFirst; last[f.node] := oldLast END
+      (* A turn that was not required and matched nothing is the last one. *)
+      ELSIF (f.count > node[f.node].min) & (i = f.start) THEN ok := Try(0, i, after)
+      ELSE loop := f.node; count := f.count END
+    ELSE
+      kind := node[x].kind;
+      IF kind = Loop THEN loop := x
+      ELSIF kind = Sequence THEN ok := Try(0, i, Push(Rest, node[x].first, 0, 0, k))
+      ELSIF kind = Choice THEN
+        y := node[x].first;
+        WHILE ~ok & (y # 0) DO ok := Try(y, i, k); y := node[y].next END
+      ELSIF kind = Group THEN ok := Try(node[x].first, i, Push(Close, node[x].value, 0, i, k))
+      ELSIF kind <= Class THEN
+        IF i < LEN(text) THEN ok := Takes(x, text[i]) & Try(0, i + 1, k) END
+      ELSE ok := Holds(kind, i) & Try(0, i, k) END
+    END;
+    IF loop # 0 THEN
+      y := node[loop].first;
+      IF count < node[loop].min THEN ok := Try(y, i, Push(Again, loop, count + 1, i, after))
+      ELSIF count = node[loop].max THEN ok := Try(0, i, after)
+      ELSIF node[loop].lazy THEN ok := Try(0, i, after) OR Try(y, i, Push(Again, loop, count + 1, i, after))
+      ELSE ok := Try(y, i, Push(Again, loop, count + 1, i, after)) OR Try(0, i, after) END
+    END;
+    top := kept;
+    RETURN ok
+  END Try;
+
+  PROCEDURE StartAt(i: INTEGER): BOOLEAN;
+  VAR g: INTEGER; ok: BOOLEAN;
+  BEGIN
+    FOR g := 0 TO MaxGroups DO first[g] := -1; last[g] := -1 END;
+    top := 0; steps := 0; ok := Try(root, i, Push(Done, 0, 0, 0, 0));
+    IF ok THEN first[0] := i; last[0] := end END;
+    RETURN ok
+  END StartAt;
+
+  PROCEDURE Cut(start, end: INTEGER): STRING;
+  VAR s: STRING;
+  BEGIN
+    IF start >= 0 THEN ASSERT(Text.Substr(text, start, end - start, s)) END;
+    RETURN s
+  END Cut;
+
+  PROCEDURE Shown(): STRING;
+  VAR s: STRING; g: INTEGER;
+  BEGIN
+    FOR g := 0 TO groups DO
+      IF g > 0 THEN s := s + "," END;
+      IF first[g] < 0 THEN s := s + "-" ELSE s := s + (Text.FromInt(first[g]) + ":" + Text.FromInt(last[g])) END
+    END;
+    RETURN s
+  END Shown;
+
+  (* The replacement for the match just found. *)
+  PROCEDURE Filled(): STRING;
+  VAR s, name: STRING; i, start, g: INTEGER;
+  BEGIN
+    i := 0;
+    WHILE i < LEN(with) DO
+      IF with[i] # "$" THEN s := s + STR(with[i]); INC(i)
+      ELSIF with[i + 1] = "$" THEN s := s + "$"; i := i + 2
+      ELSIF Digit(with[i + 1]) THEN g := ORD(with[i + 1]) - 48; s := s + Cut(first[g], last[g]); i := i + 2
+      ELSE
+        start := i + 2; i := start; WHILE with[i] # "}" DO INC(i) END;
+        ASSERT(Text.Substr(with, start, i - start, name)); INC(i);
+        FOR g := 1 TO groups DO
+          IF (name = names[g]) OR (name = Text.FromInt(g)) THEN s := s + Cut(first[g], last[g]) END
+        END
+      END
+    END;
+    RETURN s
+  END Filled;
+
+BEGIN
+  used := 1; p := 0; groups := 0; tired := FALSE; end := 0; root := Parse(); ASSERT(p = LEN(pattern));
+  whole := TRUE; IF StartAt(0) THEN answer := Shown() ELSE answer := "-" END;
+  whole := FALSE; from := 0; copied := 0; field := 0; begun := FALSE;
+  WHILE (from <= LEN(text)) & ~tired DO
+    found := FALSE;
+    WHILE (from <= LEN(text)) & ~found DO found := StartAt(from); IF ~found THEN INC(from) END END;
+    IF found THEN
+      IF begun THEN all := all + " " END; begun := TRUE; all := all + Shown();
+      replaced := replaced + (Cut(copied, first[0]) + Filled()); copied := last[0];
+      IF (last[0] > first[0]) OR (first[0] > field) & (first[0] < LEN(text)) THEN
+        pieces := pieces + (Cut(field, first[0]) + "⋮"); field := last[0]
+      END;
+      from := last[0]; IF first[0] = last[0] THEN INC(from) END
+    END
+  END;
+  IF ~begun THEN all := "-" END;
+  replaced := replaced + Cut(copied, LEN(text)); pieces := pieces + Cut(field, LEN(text));
+  answer := answer + ("¦" + all + "¦" + replaced + "¦" + pieces + "¦");
+  FOR g := groups + 1 TO MaxGroups DO names[g] := "" END;
+  RETURN ~tired
+END Answer;
+END Model.

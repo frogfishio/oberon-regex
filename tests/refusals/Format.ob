@@ -1,0 +1,20 @@
+MODULE Main;
+IMPORT Regex;
+
+(* This is built with a changed library whose Compile gives every program an unknown format, one above the real one.
+   Such a program must match nothing and give away nothing, though all its other fields are good. *)
+PROCEDURE main(): INTEGER;
+VAR r: Regex.Program; m: Regex.Match; at: INTEGER; s, piece: STRING; pieces: Regex.Pieces;
+BEGIN
+  ASSERT(Regex.Compile("(?<all>a*)", r, at) = Regex.Ok);
+  ASSERT(~Regex.Matches(r, "a")); ASSERT(~Regex.Matches(r, "")); ASSERT(~Regex.Contains(r, "a"));
+  ASSERT(~Regex.Find(r, "a", 0, m)); ASSERT(~Regex.MatchWhole(r, "a", m)); ASSERT(~Regex.FindNext(r, m));
+  ASSERT(Regex.Groups(r) = 0);
+  ASSERT(Regex.GroupIndex(r, "all") = -1);
+  ASSERT((Regex.Replace(r, "a", "x", s) = Regex.Ok) & (s = "a"));
+  s := "kept"; ASSERT((Regex.Replace(r, "a", "${all}", s) = Regex.BadReplacement) & (s = "kept"));
+  ASSERT((Regex.Replace(r, "a", "$1", s) = Regex.BadReplacement) & (s = "kept"));
+  Regex.Split(r, "a", pieces); ASSERT(Regex.NextPiece(pieces, piece) & (piece = "a") & ~Regex.NextPiece(pieces, piece));
+  RETURN 0
+END main;
+END Main.

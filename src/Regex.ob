@@ -1,0 +1,1350 @@
+(** Regular expressions in linear time. `Compile` a pattern once, then match, find, replace and split text with it. Positions count
+    characters, as STRING does. *)
+MODULE Regex;
+IMPORT M := Bytes.Managed, Text, B := Text.Builder;
+
+CONST
+  (** Done. *)
+  Ok* = 0;
+  (** The pattern is malformed. *)
+  Syntax* = 1;
+  (** The pattern uses a feature that this library leaves out, such as lookahead. *)
+  Unsupported* = 2;
+  (** The pattern or the result is over a limit in the `Options`. *)
+  TooLarge* = 3;
+  (** A `$` in the replacement is no reference, or the pattern has no such group. *)
+  BadReplacement* = 4;
+
+  (** For `options.maxResultBytes`: only memory limits the result. *)
+  Unlimited* = 9223372036854775807;
+  (** The most that `options.maxPattern` and `options.maxStates` can be. A larger number counts as this one. *)
+  MostStates* = 65536;     (* LIMITS.md#states *)
+
+  Format = 2;              (* of Program; see there *)
+  (* Matcher instructions, as stored in a Program. The first three consume one scalar. *)
+  Char = 0; Any = 1; Class = 2; Accept = 3; Fork = 4; Jump = 5; Save = 6; Check = 7;
+  AtStart = 8; AtEnd = 9; LineStart = 10; LineEnd = 11; Boundary = 12; Inside = 13;
+  (* Further tree nodes. A tree also uses the consuming and position instructions above. *)
+  Empty = 14; Cat = 15; Alt = 16; Repeat = 17; Capture = 18;
+
+  Unbounded = -1; HugeCount = 1000000000;   (* LIMITS.md#numbers-in-a-pattern *)
+  InstrBytes = 12;   (* LIMITS.md#widths *)
+  LastScalar = 10FFFFH; Surrogate = 0D800H; AfterSurrogate = 0E000H;   (* LIMITS.md#fixed-by-the-standard *)
+  Usual = 4096; Tiny = 64; Middle = 512;   (* LIMITS.md#states *)
+  Existence = 0; Bounded = 1; AllGroups = 2;   (* what a search must give: whether there is a match, where it is, or also its groups *)
+  Page = 1024;             (* LIMITS.md#pages *)
+  Short = 64;              (* characters of a match that are marked in one block; more only take longer *)
+
+TYPE
+  (** How to read a pattern, and what it may cost. Call `Defaults` first, then change what you want.
+      `anyCase`: A to Z and a to z match in either case; no other letter does.
+      `lines`: `^` also matches after a line feed, and `$` also before one.
+      `maxPattern`: characters in the pattern, 4096 by default.
+      `maxStates`: matcher states, 4096 by default. The time for each character of a text is at most in proportion to them. Raise it, up to
+      `MostStates`, for a large pattern of your own; keep it for a pattern from a stranger.
+      `maxResultBytes`: UTF-8 bytes in a result of `Replace`, `Unlimited` by default. Set it when the text comes from a stranger. *)
+  Options* = RECORD
+    anyCase*, lines*: BOOLEAN;
+    maxPattern*, maxStates*, maxResultBytes*: INTEGER
+  END;
+
+  (** A compiled pattern. It is a plain value: assign it, keep it in a record, use it from anywhere; nothing needs closing. One that was
+      never compiled matches nothing. What it holds may change in any version, so do not store its bytes. *)
+  Program* = RECORD
+    (* All parts are immutable values, so assignment shares them, and matching depends on nothing else. ANY change of what is written
+       here, or of the instruction numbers above, must raise Format. A program with another format, such as 0 for one that was never
+       compiled, matches nothing and none of its other fields is read.
+
+       Code holds count instructions of InstrBytes = 12 bytes: op in 1 byte, depth in 3, then x and y in 4 each, lowest byte first. Depth
+       counts the enclosing repeats that need an empty-iteration check. The first instruction is number 0 and the last is Accept. Each goes
+       on to the next one unless it says otherwise.
+         Char        takes the scalar x or y, which are equal unless case is ignored
+         Any         takes any scalar but a line feed
+         Class       takes a scalar in one of the y ranges from range number x on, sorted and not touching
+         Accept      the whole pattern has matched
+         Fork        goes on at x, or else at y
+         Jump        goes on at x
+         Save        stores the position in slot x: group n starts in slot 2n and ends in slot 2n+1
+         Check       ends one turn of a repeat: goes on at y if the turn took nothing, else at x
+         AtStart AtEnd LineStart LineEnd Boundary Inside   go on only at such a place
+       Unused x and y are 0. *)
+    format: INTEGER;       (* Format *)
+    code: BYTES;           (* the instructions *)
+    sets: STRING;          (* first and last scalar of each class range *)
+    names: STRING;         (* for each group from 1 on its name, or nothing, and then a comma *)
+    count: INTEGER;        (* instructions *)
+    size: INTEGER;         (* the sum of depth + 1 over all instructions *)
+    groups: INTEGER;       (* capture groups, without group 0 *)
+    maxResult: INTEGER     (* UTF-8 bytes; this one is for Replace alone *)
+  END;
+
+  (* For each position from low to high the set of matcher states from which the pattern can still be completed. A set has a bit for each state.
+     The positions lie in blocks of step. Near has the sets of one block, and far the first set of every block but the first. Both begin with the
+     highest position, because they are made from the end. *)
+  Marks = RECORD
+    low, high, step, block: INTEGER;
+    exact: BOOLEAN;        (* the match must end at high; else it may end anywhere *)
+    near, far: BYTES
+  END;
+  (* What a search leaves for the next one in the same text. Wasted counts the characters that were read beyond the end of a match. Once they are
+     more than the whole text, the rest is marked, and no search reads beyond its match again. *)
+  Trail = RECORD wasted: INTEGER; marked: BOOLEAN; marks: Marks END;
+  Place = RECORD
+    start, end: INTEGER;
+    slots: BYTES           (* from group 1 on, start and end in 8 bytes each and one higher, or 0 for a group that took no part *)
+  END;
+
+  (** Where a pattern matched: `count` characters from `start` on. `Group`, `GroupNamed` and `Span` read the groups. A match is a plain
+      value and keeps the text. *)
+  Match* = RECORD
+    start*, count*: INTEGER;
+    known: INTEGER;        (* groups including group 0, or 0 before the first match *)
+    text: STRING; program: Program; place: Place; trail: Trail
+  END;
+  (** A text that `Split` has prepared, for `NextPiece`. *)
+  Pieces* = RECORD
+    program: Program; text: STRING; field, from: INTEGER; active: BOOLEAN; trail: Trail
+  END;
+
+  (* An instruction as Program describes it. Base is the number of its first matcher state. *)
+  Instr = RECORD op, depth, base, x, y: INTEGER END;
+  Node = RECORD
+    kind, first, next, x, y, min, max: INTEGER;
+    n, w: INTEGER;         (* instructions, and matcher states outside any checked repeat *)
+    lazy, nullable: BOOLEAN;
+    up, step, depth, child, start, end: INTEGER   (* while it is being emitted *)
+  END;
+  (* A group that is open while the pattern is read, or the pattern itself. *)
+  Level = RECORD
+    where, capture: INTEGER;
+    bar, whole, branch: INTEGER;     (* position of the last |, or -1; the tree so far; its last alternative *)
+    result, first, last: INTEGER     (* of the sequence that is being read *)
+  END;
+
+(* ---- Character sets ---- *)
+
+PROCEDURE IsDigit(c: INTEGER): BOOLEAN;
+RETURN (c >= 48) & (c <= 57)
+END IsDigit;
+
+PROCEDURE IsLetter(c: INTEGER): BOOLEAN;
+RETURN ((c >= 65) & (c <= 90)) OR ((c >= 97) & (c <= 122))
+END IsLetter;
+
+PROCEDURE IsWord(c: INTEGER): BOOLEAN;
+RETURN IsLetter(c) OR IsDigit(c) OR (c = 95)
+END IsWord;
+
+PROCEDURE Has(letters: STRING; c: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < LEN(letters)) & (ORD(letters[i]) # c) DO INC(i) END;
+  RETURN i < LEN(letters)
+END Has;
+
+(* The number of the group with this name in a list of names, or -1. An unnamed group has no name to find. *)
+PROCEDURE Named(names, name: STRING): INTEGER;
+VAR i, j, group, found: INTEGER;
+BEGIN
+  i := 0; group := 1; found := -1;
+  WHILE (found < 0) & (i < LEN(names)) DO
+    j := 0;
+    WHILE (j < LEN(name)) & (names[i] # ",") & (names[i] = name[j]) DO INC(i); INC(j) END;
+    IF (j > 0) & (j = LEN(name)) & (names[i] = ",") THEN found := group END;
+    WHILE names[i] # "," DO INC(i) END;
+    INC(i); INC(group)
+  END;
+  RETURN found
+END Named;
+
+(* ---- Compiler ---- *)
+
+(* Parse into a tree, check its size, then emit. The tree makes the size known before any repeat is expanded, so a short hostile pattern
+   cannot ask for a large expansion. Open groups are kept in level and not in calls, so nesting costs no stack. The arrays are as long as
+   Compile needs them for this pattern. *)
+PROCEDURE Build(pattern: STRING; options: Options; VAR program: Program; VAR at: INTEGER; VAR why: STRING;
+                VAR node: ARRAY OF Node; VAR level: ARRAY OF Level; VAR lo, hi: ARRAY OF INTEGER): INTEGER;
+VAR
+  known: ARRAY 6 OF INTEGER;      (* class table position plus 1 of \d \D \w \W \s \S *)   (* LIMITS.md#classes *)
+  knownCount: ARRAY 6 OF INTEGER;   (* LIMITS.md#classes *)
+  used, ranges, pos, groups, status, root, n: INTEGER;
+  names: STRING;                  (* as in Program *)
+  fresh: Program;
+  page: ARRAY Page OF BYTE; filled: INTEGER;   (* code that is not in fresh yet *)
+
+  PROCEDURE Fail(s, where: INTEGER; reason: STRING);
+  BEGIN
+    IF status = Ok THEN status := s; at := where; why := reason END
+  END Fail;
+
+  PROCEDURE Peek(offset: INTEGER): INTEGER;
+  VAR c: INTEGER;
+  BEGIN
+    c := -1;
+    IF pos + offset < LEN(pattern) THEN c := ORD(pattern[pos + offset]) END;
+    RETURN c
+  END Peek;
+
+  PROCEDURE New(kind: INTEGER): INTEGER;
+  VAR index: INTEGER;
+  BEGIN
+    index := 0;
+    ASSERT(used < LEN(node)); index := used; INC(used);
+    node[index].kind := kind;
+    IF (kind # Empty) & (kind < Empty) THEN node[index].n := 1; node[index].w := 1 END;
+    node[index].nullable := (kind >= AtStart) & (kind <= Empty);
+    RETURN index
+  END New;
+
+  PROCEDURE Fits(index, where: INTEGER);
+  BEGIN
+    IF node[index].w >= options.maxStates THEN Fail(TooLarge, where, "the pattern needs too many matcher states") END
+  END Fits;
+
+  PROCEDURE AddRange(first, last: INTEGER);
+  BEGIN
+    ASSERT(ranges < LEN(lo)); lo[ranges] := first; hi[ranges] := last; INC(ranges)
+  END AddRange;
+
+  (* The other case of an ASCII letter, or c itself. *)
+  PROCEDURE Partner(c: INTEGER): INTEGER;
+  BEGIN
+    IF (c >= 65) & (c <= 90) THEN c := c + 32 ELSIF (c >= 97) & (c <= 122) THEN c := c - 32 END;
+    RETURN c
+  END Partner;
+
+  PROCEDURE NewChar(c: INTEGER): INTEGER;
+  VAR result: INTEGER;
+  BEGIN
+    result := New(Char); node[result].x := c; node[result].y := c;
+    IF options.anyCase THEN node[result].y := Partner(c) END;
+    RETURN result
+  END NewChar;
+
+  (* Sort and merge the ranges from start on, and complement them when negated. *)
+  PROCEDURE CloseSet(start: INTEGER; negated: BOOLEAN);
+  VAR i, j, a, b, last, from: INTEGER;
+  BEGIN
+    FOR i := start + 1 TO ranges - 1 DO
+      a := lo[i]; b := hi[i]; j := i;
+      WHILE (j > start) & (lo[j-1] > a) DO lo[j] := lo[j-1]; hi[j] := hi[j-1]; DEC(j) END;
+      lo[j] := a; hi[j] := b
+    END;
+    last := ranges; ranges := start;
+    FOR i := start TO last - 1 DO
+      IF (ranges > start) & (lo[i] <= hi[ranges-1] + 1) THEN
+        IF hi[i] > hi[ranges-1] THEN hi[ranges-1] := hi[i] END
+      ELSE AddRange(lo[i], hi[i]) END
+    END;
+    IF negated THEN
+      last := ranges; ranges := start; from := 0;
+      FOR i := start TO last DO
+        IF i = last THEN a := LastScalar + 1; b := a ELSE a := lo[i]; b := hi[i] END;
+        DEC(a);
+        IF (from >= Surrogate) & (from < AfterSurrogate) THEN from := AfterSurrogate END;
+        IF (a >= Surrogate) & (a < AfterSurrogate) THEN a := Surrogate - 1 END;
+        IF from <= a THEN AddRange(from, a) END;
+        from := b + 1
+      END
+    END
+  END CloseSet;
+
+  (* Add the part of first to last that lies in the alphabet starting at letter, in its other case. *)
+  PROCEDURE AddOther(first, last, letter: INTEGER);
+  BEGIN
+    IF first < letter THEN first := letter END;
+    IF last > letter + 25 THEN last := letter + 25 END;
+    IF first <= last THEN AddRange(Partner(first), Partner(last)) END
+  END AddOther;
+
+  (* Close the set under ASCII case. This must come before the set is negated. *)
+  PROCEDURE FoldSet(start: INTEGER);
+  VAR i, last: INTEGER;
+  BEGIN
+    CloseSet(start, FALSE); last := ranges;
+    FOR i := start TO last - 1 DO AddOther(lo[i], hi[i], 65); AddOther(lo[i], hi[i], 97) END   (* LIMITS.md#letters *)
+  END FoldSet;
+
+  (* Set numbers follow the letters of "dDwWsS". *)
+  PROCEDURE AddEscape(set: INTEGER);
+  VAR start: INTEGER;
+  BEGIN
+    start := ranges;
+    IF set < 2 THEN AddRange(48, 57)
+    ELSIF set < 4 THEN AddRange(48, 57); AddRange(65, 90); AddRange(95, 95); AddRange(97, 122)
+    ELSE AddRange(9, 13); AddRange(32, 32) END;
+    CloseSet(start, ODD(set))
+  END AddEscape;
+
+  (* Read the escape at pos. Set is -1 for a single scalar, returned in c. *)
+  PROCEDURE Escape(inClass: BOOLEAN; VAR c, set: INTEGER);
+  VAR e, i: INTEGER; sets: STRING;
+  BEGIN
+    e := Peek(1); set := -1; c := 0; sets := "dDwWsS";
+    IF e < 0 THEN Fail(Syntax, pos, "nothing follows the backslash")
+    ELSIF e = 110 THEN c := 10
+    ELSIF e = 114 THEN c := 13
+    ELSIF e = 116 THEN c := 9
+    ELSIF Has(sets, e) THEN
+      FOR i := 0 TO 5 DO IF ORD(sets[i]) = e THEN set := i END END   (* LIMITS.md#classes *)
+    ELSIF IsDigit(e) THEN Fail(Unsupported, pos, "backreferences are not supported")
+    ELSIF inClass & Has("bB", e) THEN Fail(Unsupported, pos, "\\b and \\B have no meaning inside a class")
+    ELSIF Has("AEGHKNPQRUVXZacefghkopuvxz", e) THEN Fail(Unsupported, pos, "this escape is not supported")
+    ELSIF (e < 32) OR (e > 126) OR IsLetter(e) THEN Fail(Syntax, pos, "unknown escape")
+    ELSE c := e END;
+    pos := pos + 2
+  END Escape;
+
+  PROCEDURE ParseClass(): INTEGER;
+  VAR result, open, start, c, d, set, where: INTEGER; negated, first, done: BOOLEAN; seen: SET;
+
+    PROCEDURE Member;
+    BEGIN
+      set := -1; c := Peek(0);
+      IF c = 92 THEN Escape(TRUE, c, set) ELSE INC(pos) END
+    END Member;
+
+  BEGIN
+    open := pos; INC(pos); start := ranges; first := TRUE; done := FALSE; seen := {};
+    negated := Peek(0) = 94;
+    IF negated THEN INC(pos) END;
+    WHILE ~done & (status = Ok) DO
+      where := pos;
+      IF pos >= LEN(pattern) THEN Fail(Syntax, open, "the class is never closed")
+      ELSIF (Peek(0) = 93) & ~first THEN INC(pos); done := TRUE
+      ELSIF (Peek(0) = 91) & (Peek(1) = 58) THEN
+        Fail(Unsupported, pos, "named classes such as [:alpha:] are not supported")
+      ELSE
+        Member; d := c;
+        IF set >= 0 THEN
+          IF ~(set IN seen) & (status = Ok) THEN INCL(seen, set); AddEscape(set) END
+        END;
+        IF (Peek(0) = 45) & (Peek(1) >= 0) & (Peek(1) # 93) THEN
+          IF set < 0 THEN INC(pos); Member END;
+          IF set >= 0 THEN Fail(Syntax, where, "a range needs a single character at each end")
+          ELSIF c < d THEN Fail(Syntax, where, "the range runs backwards") END;
+          AddRange(d, c)
+        ELSIF set < 0 THEN AddRange(c, c) END
+      END;
+      first := FALSE
+    END;
+    result := New(Class);
+    IF status = Ok THEN
+      IF options.anyCase THEN FoldSet(start) END;
+      CloseSet(start, negated); node[result].x := start; node[result].y := ranges - start
+    END;
+    RETURN result
+  END ParseClass;
+
+  (* Read the name and the > after it. No other group may have the name. *)
+  PROCEDURE ParseName(open: INTEGER): STRING;
+  VAR name: STRING; first: INTEGER;
+  BEGIN
+    first := pos;
+    WHILE IsWord(Peek(0)) & ((pos > first) OR ~IsDigit(Peek(0))) DO INC(pos) END;
+    IF pos >= LEN(pattern) THEN Fail(Syntax, open, "the group name is never closed")
+    ELSIF (pos = first) OR (Peek(0) # 62) THEN
+      Fail(Syntax, pos, "a group name is an ASCII letter or _, then letters, digits or _, and ends with >")
+    ELSE
+      ASSERT(Text.Substr(pattern, first, pos - first, name)); INC(pos);
+      IF Named(names, name) > 0 THEN Fail(Syntax, first, "another group already has this name") END
+    END;
+    RETURN name
+  END ParseName;
+
+  (* Read one character, class, escape or position. Bare is TRUE for a position, which cannot be repeated. *)
+  PROCEDURE ParseAtom(VAR bare: BOOLEAN): INTEGER;
+  VAR result, c, set: INTEGER;
+  BEGIN
+    c := Peek(0); result := 0; bare := FALSE;
+    IF c = 91 THEN result := ParseClass()
+    ELSIF c = 46 THEN INC(pos); result := New(Any)
+    ELSIF c = 94 THEN INC(pos); bare := TRUE;
+      IF options.lines THEN result := New(LineStart) ELSE result := New(AtStart) END
+    ELSIF c = 36 THEN INC(pos); bare := TRUE;
+      IF options.lines THEN result := New(LineEnd) ELSE result := New(AtEnd) END
+    ELSIF (c = 92) & (Peek(1) = 98) THEN pos := pos + 2; result := New(Boundary); bare := TRUE
+    ELSIF (c = 92) & (Peek(1) = 66) THEN pos := pos + 2; result := New(Inside); bare := TRUE
+    ELSIF c = 92 THEN
+      Escape(FALSE, c, set);
+      IF set < 0 THEN result := NewChar(c)
+      ELSE
+        IF known[set] = 0 THEN
+          known[set] := ranges + 1; AddEscape(set); knownCount[set] := ranges + 1 - known[set]
+        END;
+        result := New(Class); node[result].x := known[set] - 1; node[result].y := knownCount[set]
+      END
+    ELSIF (c = 42) OR (c = 43) OR (c = 63) THEN Fail(Syntax, pos, "there is nothing here to repeat")
+    ELSIF c = 123 THEN Fail(Syntax, pos, "a literal { must be written as \\{")
+    ELSE INC(pos); result := NewChar(c) END;
+    RETURN result
+  END ParseAtom;
+
+  (* Read the start of a group at pos. Capture is its number, or 0. *)
+  PROCEDURE ParseOpen(VAR capture: INTEGER);
+  VAR where: INTEGER; captures, named: BOOLEAN; name: STRING;
+  BEGIN
+    where := pos; capture := 0;
+    named := (Peek(1) = 63) & (Peek(2) = 60) & (Peek(3) # 61) & (Peek(3) # 33);
+    captures := named OR (Peek(1) # 63);
+    IF named THEN pos := pos + 3
+    ELSIF captures THEN INC(pos)
+    ELSIF Peek(2) = 58 THEN pos := pos + 3
+    ELSIF (Peek(2) = 80) & (Peek(3) = 60) THEN
+      Fail(Unsupported, where, "a named group is written (?<name>x), without the P")
+    ELSIF (Peek(2) >= 0) & Has("=!<", Peek(2)) THEN
+      Fail(Unsupported, where, "lookahead and lookbehind are not supported")
+    ELSIF (Peek(2) >= 0) & Has("iLmsuxaUJn-", Peek(2)) THEN
+      Fail(Unsupported, where, "inline flags are not supported; CompileWith takes options")
+    ELSIF (Peek(2) >= 0) & Has(">P#pCR|&'+0123456789", Peek(2)) THEN
+      Fail(Unsupported, where, "this kind of group is not supported")
+    ELSE Fail(Syntax, where, "unknown kind of group") END;
+    IF captures THEN
+      INC(groups); capture := groups;
+      IF named THEN name := ParseName(where) END;
+      names := names + (name + ",")
+    END
+  END ParseOpen;
+
+  PROCEDURE Number(VAR value: INTEGER): BOOLEAN;
+  VAR ok: BOOLEAN;
+  BEGIN
+    ok := IsDigit(Peek(0)); value := 0;
+    WHILE IsDigit(Peek(0)) DO
+      IF value < HugeCount THEN value := 10 * value + Peek(0) - 48 END;
+      INC(pos)
+    END;
+    RETURN ok
+  END Number;
+
+  (* Wrap the atom in the repeat at pos, if there is one. *)
+  PROCEDURE ParseRepeat(atom: INTEGER; bare: BOOLEAN): INTEGER;
+  VAR result, where, c, min, max, extra, n, w: INTEGER; ok, lazy: BOOLEAN;
+  BEGIN
+    where := pos; c := Peek(0); result := atom;
+    IF (c = 42) OR (c = 43) OR (c = 63) OR (c = 123) THEN
+      INC(pos); min := 0; max := Unbounded; lazy := FALSE;
+      IF c = 43 THEN min := 1
+      ELSIF c = 63 THEN max := 1
+      ELSIF c = 123 THEN
+        ok := Number(min); max := min;
+        IF ok & (Peek(0) = 44) THEN
+          INC(pos); IF Peek(0) = 125 THEN max := Unbounded ELSE ok := Number(max) END
+        END;
+        IF ok & (Peek(0) = 125) THEN INC(pos)
+        ELSE Fail(Syntax, where, "a repeat count is written {n}, {n,} or {n,m}; a literal { is written \\{") END;
+        IF (max # Unbounded) & (max < min) THEN Fail(Syntax, where, "the largest repeat count is below the smallest") END;
+        IF (min > options.maxStates) OR (max > options.maxStates) THEN Fail(TooLarge, where, "the repeat count is too large") END
+      END;
+      IF bare THEN Fail(Syntax, where, "there is nothing here to repeat") END;
+      IF Peek(0) = 63 THEN lazy := TRUE; INC(pos)
+      ELSIF Peek(0) = 43 THEN Fail(Unsupported, pos, "possessive repeats are not supported") END;
+      c := Peek(0);
+      IF (c = 42) OR (c = 43) OR (c = 63) OR (c = 123) THEN
+        Fail(Syntax, pos, "a repeat cannot follow a repeat; group the first one")
+      END;
+      IF (max = 0) OR (node[atom].n = 0) THEN result := New(Empty)
+      ELSIF (min # 1) OR (max # 1) THEN
+        n := min * node[atom].n; w := min * node[atom].w;
+        IF node[atom].nullable & (max = Unbounded) THEN
+          n := n + node[atom].n + 2; w := w + node[atom].w + node[atom].n + 3
+        ELSIF max = Unbounded THEN
+          IF min = 0 THEN n := node[atom].n + 2; w := node[atom].w + 2 ELSE INC(n); INC(w) END
+        ELSIF max > min THEN
+          extra := max - min;
+          n := n + extra * (node[atom].n + 1); w := w + extra * (node[atom].w + 1);
+          IF node[atom].nullable THEN n := n + extra - 1; w := w + (extra - 1) * (node[atom].n + 2) END
+        END;
+        result := New(Repeat); node[result].first := atom;
+        node[result].min := min; node[result].max := max; node[result].lazy := lazy;
+        node[result].n := n; node[result].w := w;
+        node[result].nullable := (min = 0) OR node[atom].nullable; Fits(result, where)
+      END
+    END;
+    RETURN result
+  END ParseRepeat;
+
+  PROCEDURE OpenLevel(VAR l: Level; where, capture: INTEGER);
+  BEGIN
+    l.where := where; l.capture := capture; l.bar := -1; l.whole := 0; l.branch := 0; l.result := 0; l.first := 0; l.last := 0
+  END OpenLevel;
+
+  (* Put item, which begins at where, behind the sequence. *)
+  PROCEDURE Append(VAR l: Level; item, where: INTEGER);
+  BEGIN
+    IF node[item].n > 0 THEN
+      IF l.first = 0 THEN l.first := item
+      ELSE
+        IF l.result = 0 THEN
+          l.result := New(Cat); node[l.result].first := l.first; node[l.result].n := node[l.first].n;
+          node[l.result].w := node[l.first].w; node[l.result].nullable := node[l.first].nullable
+        END;
+        node[l.last].next := item;
+        node[l.result].n := node[l.result].n + node[item].n; node[l.result].w := node[l.result].w + node[item].w;
+        node[l.result].nullable := node[l.result].nullable & node[item].nullable; Fits(l.result, where)
+      END;
+      l.last := item
+    END
+  END Append;
+
+  (* The sequence is over. Make it the tree, or one more alternative. *)
+  PROCEDURE CloseBranch(VAR l: Level);
+  VAR branch: INTEGER;
+  BEGIN
+    IF l.first = 0 THEN branch := New(Empty) ELSIF l.result = 0 THEN branch := l.first ELSE branch := l.result END;
+    IF l.bar < 0 THEN l.whole := branch
+    ELSE
+      node[l.branch].next := branch;
+      node[l.whole].n := node[l.whole].n + node[branch].n + 2; node[l.whole].w := node[l.whole].w + node[branch].w + 2;
+      node[l.whole].nullable := node[l.whole].nullable OR node[branch].nullable; Fits(l.whole, l.bar)
+    END;
+    l.branch := branch; l.result := 0; l.first := 0; l.last := 0
+  END CloseBranch;
+
+  (* A | is at pos. *)
+  PROCEDURE NextBranch(VAR l: Level);
+  VAR first: INTEGER;
+  BEGIN
+    CloseBranch(l);
+    IF l.bar < 0 THEN
+      first := l.whole; l.whole := New(Alt); node[l.whole].first := first;
+      node[l.whole].n := node[first].n; node[l.whole].w := node[first].w; node[l.whole].nullable := node[first].nullable
+    END;
+    l.bar := pos; INC(pos)
+  END NextBranch;
+
+  (* The tree of the whole pattern. *)
+  PROCEDURE Parse(): INTEGER;
+  VAR c, top, where, item, body, capture: INTEGER; bare, done: BOOLEAN;
+  BEGIN
+    top := 0; done := FALSE; OpenLevel(level[0], 0, 0);
+    WHILE (status = Ok) & ~done DO
+      c := Peek(0); where := pos;
+      IF c = 40 THEN
+        ParseOpen(capture); INC(top); OpenLevel(level[top], where, capture)
+      ELSIF c = 124 THEN NextBranch(level[top])
+      ELSIF (c < 0) OR (c = 41) THEN
+        CloseBranch(level[top]);
+        IF top = 0 THEN
+          done := TRUE; IF c = 41 THEN Fail(Syntax, pos, "no group is open here") END
+        ELSIF c < 0 THEN Fail(Syntax, level[top].where, "the group is never closed")
+        ELSE
+          INC(pos); body := level[top].whole; item := body; where := level[top].where;
+          IF level[top].capture > 0 THEN
+            item := New(Capture); node[item].x := level[top].capture; node[item].first := body;
+            node[item].n := node[body].n + 2; node[item].w := node[body].w + 2;
+            node[item].nullable := node[body].nullable; Fits(item, where)
+          END;
+          DEC(top); IF status = Ok THEN item := ParseRepeat(item, FALSE); Append(level[top], item, where) END
+        END
+      ELSE
+        item := ParseAtom(bare);
+        IF status = Ok THEN item := ParseRepeat(item, bare) END;
+        IF status = Ok THEN Append(level[top], item, where) END
+      END
+    END;
+    RETURN level[0].whole
+  END Parse;
+
+  PROCEDURE Flush;
+  VAR part: BYTES; s: INTEGER;
+  BEGIN
+    s := M.Freeze(page, filled, part); ASSERT(s = M.Ok); fresh.code := fresh.code + part; filled := 0
+  END Flush;
+
+  PROCEDURE PutNumber(x, bytes: INTEGER);
+  VAR i: INTEGER;
+  BEGIN
+    FOR i := 1 TO bytes DO page[filled] := x MOD 256; x := x DIV 256; INC(filled) END
+  END PutNumber;
+
+  PROCEDURE Put(op, depth, x, y: INTEGER);
+  BEGIN
+    IF filled + InstrBytes > LEN(page) THEN Flush END;
+    PutNumber(op, 1); PutNumber(depth, 3); PutNumber(x, 4); PutNumber(y, 4); INC(n); fresh.size := fresh.size + depth + 1   (* LIMITS.md#widths *)
+  END Put;
+
+  PROCEDURE PutSplit(depth, body, end: INTEGER; lazy: BOOLEAN);
+  BEGIN
+    IF lazy THEN Put(Fork, depth, end, body) ELSE Put(Fork, depth, body, end) END
+  END PutSplit;
+
+  PROCEDURE Enter(index, up, depth: INTEGER);
+  BEGIN
+    node[index].up := up; node[index].depth := depth; node[index].step := 0; node[index].start := n; node[index].end := n + node[index].n
+  END Enter;
+
+  (* Write what stands around the children of a repeat, up to the next child. Done children are written already. An optional iteration that
+     matched the empty text leaves the repeat. Required ones do not. *)
+  PROCEDURE EmitRepeat(index, done: INTEGER; VAR child, inner: INTEGER);
+  VAR body, min, max, depth, end, start: INTEGER; checked, lazy: BOOLEAN;
+  BEGIN
+    body := node[index].first; min := node[index].min; max := node[index].max; depth := node[index].depth; end := node[index].end;
+    start := node[index].start; checked := node[body].nullable; lazy := node[index].lazy; child := 0; inner := depth;
+    IF done < min THEN node[index].start := n; child := body
+    ELSIF max # Unbounded THEN
+      IF checked & (done > min) & (done < max) THEN Put(Check, depth + 1, n + 1, end) END;
+      IF done < max THEN
+        PutSplit(depth, n + 1, end, lazy); child := body; IF checked & (done + 1 < max) THEN INC(inner) END
+      END
+    ELSIF checked THEN
+      IF done = min THEN node[index].start := n; PutSplit(depth, n + 1, end, lazy); child := body; INC(inner)
+      ELSE Put(Check, depth + 1, start, end) END
+    ELSIF min = 0 THEN
+      IF done = 0 THEN PutSplit(depth, n + 1, end, lazy); child := body ELSE Put(Jump, depth, start, 0) END
+    ELSE PutSplit(depth, start, end, lazy) END
+  END EmitRepeat;
+
+  (* Write the instructions of the tree. Each node knows the one above it, so no stack is needed. *)
+  PROCEDURE Emit(root: INTEGER);
+  VAR at, kind, step, child, inner: INTEGER;
+  BEGIN
+    at := root; Enter(root, 0, 0);
+    WHILE at # 0 DO
+      kind := node[at].kind; step := node[at].step; INC(node[at].step); child := 0; inner := node[at].depth;
+      IF (kind = Cat) OR (kind = Alt) THEN
+        IF step = 0 THEN child := node[at].first
+        ELSE
+          child := node[node[at].child].next;
+          IF (kind = Alt) & (child # 0) THEN Put(Jump, inner, node[at].end, 0) END
+        END;
+        node[at].child := child;
+        IF (kind = Alt) & (child # 0) THEN
+          IF node[child].next # 0 THEN Put(Fork, inner, n + 1, n + node[child].n + 2) END
+        END
+      ELSIF kind = Capture THEN
+        Put(Save, inner, 2 * node[at].x + step, 0);
+        IF step = 0 THEN child := node[at].first END
+      ELSIF kind = Repeat THEN EmitRepeat(at, step, child, inner)
+      ELSIF kind # Empty THEN Put(kind, inner, node[at].x, node[at].y) END;
+      IF child # 0 THEN Enter(child, at, inner); at := child
+      ELSE ASSERT(n = node[at].end); at := node[at].up END
+    END
+  END Emit;
+
+  PROCEDURE Publish(root: INTEGER);
+  VAR sets: B.Builder; i: INTEGER;
+  BEGIN
+    Emit(root); Put(Accept, 0, 0, 0); Flush; ASSERT(fresh.size = node[root].w + 1); ASSERT(B.Init(sets, 8 * LEN(lo)));
+    FOR i := 0 TO ranges - 1 DO
+      ASSERT(B.AppendChar(sets, CHR(lo[i])) & B.AppendChar(sets, CHR(hi[i])))
+    END;
+    fresh.format := Format; fresh.sets := B.Snapshot(sets); fresh.names := names; fresh.count := n; fresh.groups := groups;
+    fresh.maxResult := options.maxResultBytes; program := fresh
+  END Publish;
+
+BEGIN
+  status := Ok; at := -1; used := 1; root := Parse();
+  IF status = Ok THEN Publish(root) END;
+  RETURN status
+END Build;
+
+(* The smallest arrays that are long enough: two nodes for each character of the pattern, and three ranges. *)
+PROCEDURE BuildTiny(pattern: STRING; options: Options; VAR program: Program; VAR at: INTEGER; VAR why: STRING): INTEGER;
+VAR node: ARRAY 2 * Tiny + 8 OF Node; level: ARRAY Tiny + 1 OF Level; lo, hi: ARRAY 3 * Tiny + 64 OF INTEGER;   (* LIMITS.md#parts-of-a-pattern *)
+BEGIN
+  RETURN Build(pattern, options, program, at, why, node, level, lo, hi)
+END BuildTiny;
+
+PROCEDURE BuildUsual(pattern: STRING; options: Options; VAR program: Program; VAR at: INTEGER; VAR why: STRING): INTEGER;
+VAR node: ARRAY 2 * Usual + 8 OF Node; level: ARRAY Usual + 1 OF Level; lo, hi: ARRAY 3 * Usual + 64 OF INTEGER;   (* LIMITS.md#parts-of-a-pattern *)
+BEGIN
+  RETURN Build(pattern, options, program, at, why, node, level, lo, hi)
+END BuildUsual;
+
+PROCEDURE BuildMost(pattern: STRING; options: Options; VAR program: Program; VAR at: INTEGER; VAR why: STRING): INTEGER;
+VAR node: ARRAY 2 * MostStates + 8 OF Node; level: ARRAY MostStates + 1 OF Level; lo, hi: ARRAY 3 * MostStates + 64 OF INTEGER;   (* LIMITS.md#parts-of-a-pattern *)
+BEGIN
+  RETURN Build(pattern, options, program, at, why, node, level, lo, hi)
+END BuildMost;
+
+PROCEDURE Compiled(pattern: STRING; wanted: Options; VAR program: Program; VAR at: INTEGER; VAR why: STRING): INTEGER;
+VAR status: INTEGER; options: Options;
+BEGIN
+  options := wanted;
+  IF options.maxPattern > MostStates THEN options.maxPattern := MostStates END;
+  IF options.maxStates > MostStates THEN options.maxStates := MostStates END;
+  IF LEN(pattern) > options.maxPattern THEN status := TooLarge; at := options.maxPattern; why := "the pattern is too long"
+  ELSIF LEN(pattern) <= Tiny THEN status := BuildTiny(pattern, options, program, at, why)
+  ELSIF LEN(pattern) <= Usual THEN status := BuildUsual(pattern, options, program, at, why)
+  ELSE status := BuildMost(pattern, options, program, at, why) END;
+  RETURN status
+END Compiled;
+
+(** The options that `Compile` uses: upper and lower case differ, `^` and `$` are the ends of the text, `maxPattern` and `maxStates` are
+    4096, and `maxResultBytes` is `Unlimited`. *)
+PROCEDURE Defaults*(VAR options: Options);
+BEGIN
+  options.anyCase := FALSE; options.lines := FALSE;
+  options.maxPattern := Usual; options.maxStates := Usual; options.maxResultBytes := Unlimited
+END Defaults;
+
+(*! do you want a match that ignores upper and lower case, or ^ and $ at every line? *)
+(** As `Compile`, with options. *)
+PROCEDURE CompileWith*(pattern: STRING; options: Options; VAR program: Program; VAR at: INTEGER): INTEGER;
+VAR why: STRING;
+BEGIN
+  RETURN Compiled(pattern, options, program, at, why)
+END CompileWith;
+
+(** Check a pattern and make a `Program` from it. `Syntax`, `Unsupported` or `TooLarge` leave program unchanged, and at is the position
+    of the fault; after `Ok` it is -1. `Explain` says in words what is wrong. *)
+PROCEDURE Compile*(pattern: STRING; VAR program: Program; VAR at: INTEGER): INTEGER;
+VAR options: Options;
+BEGIN
+  Defaults(options);
+  RETURN CompileWith(pattern, options, program, at)
+END Compile;
+
+(** As `Compile`, but A to Z and a to z match in either case. No other letter does. *)
+PROCEDURE CompileAnyCase*(pattern: STRING; VAR program: Program; VAR at: INTEGER): INTEGER;
+VAR options: Options;
+BEGIN
+  Defaults(options); options.anyCase := TRUE;
+  RETURN CompileWith(pattern, options, program, at)
+END CompileAnyCase;
+
+(** What is wrong with the pattern and where, such as "the group is never closed, at position 0", for a person. The limits are those
+    of `Defaults`. *)
+PROCEDURE Explain*(pattern: STRING): STRING;
+VAR program: Program; options: Options; at, status: INTEGER; why: STRING;
+BEGIN
+  Defaults(options); status := Compiled(pattern, options, program, at, why);
+  IF status = Ok THEN why := "the pattern is valid"
+  ELSE why := why + (", at position " + Text.FromInt(at)) END;
+  RETURN why
+END Explain;
+
+(** What a status means, in a few words. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  IF status = Ok THEN s := "no error"
+  ELSIF status = Syntax THEN s := "the pattern is not a valid regular expression"
+  ELSIF status = Unsupported THEN s := "the pattern uses a feature that this library does not support"
+  ELSIF status = TooLarge THEN s := "the pattern or the result is over a limit in the options"
+  ELSIF status = BadReplacement THEN s := "the replacement has a $ that is not $0 to $9, ${n}, ${name} or $$, or asks for a group that the pattern does not have"
+  ELSE s := "unknown status" END;
+  RETURN s
+END Describe;
+
+(** The number of capture groups, without group 0, which is the whole match. *)
+PROCEDURE Groups*(program: Program): INTEGER;
+VAR groups: INTEGER;
+BEGIN
+  groups := 0;
+  IF program.format = Format THEN groups := program.groups END;
+  RETURN groups
+END Groups;
+
+(** The number of the group with this name, for `Group` and `Span`, or -1 if the pattern has none. *)
+PROCEDURE GroupIndex*(program: Program; name: STRING): INTEGER;
+VAR group: INTEGER;
+BEGIN
+  group := -1;
+  IF program.format = Format THEN group := Named(program.names, name) END;
+  RETURN group
+END GroupIndex;
+
+(*! do you want to put a text from somebody else into a pattern? *)
+(** A pattern that matches exactly this text, whatever characters it holds. *)
+PROCEDURE Escaped*(text: STRING): STRING;
+VAR b: B.Builder; i: INTEGER;
+BEGIN
+  ASSERT(B.Init(b, Unlimited));
+  FOR i := 0 TO LEN(text) - 1 DO
+    IF Has("\\.+*?()|[]{}^$", ORD(text[i])) THEN ASSERT(B.AppendChar(b, "\\")) END;
+    ASSERT(B.AppendChar(b, text[i]))
+  END;
+  RETURN B.Snapshot(b)
+END Escaped;
+
+(* ---- Matcher ---- *)
+
+(* Find the first match in text from from on, with whole only one that takes all of it. What place gets is said by want.
+
+   Two ways lead to the same match. Pike advances every live thread together, one scalar at a time. Threads stay in priority order, and each
+   matcher state is entered at most once for a position, so the work is at most size steps for each. A state is an instruction and a level: how
+   many of the enclosing checked repeats, counted from the outside, have consumed something in their current iteration. It gives start and end.
+
+   Walk needs marks: for each position the states from which the pattern can still be completed, made by Fill from the end of the text to the front.
+   A single thread that takes the first way that is marked never has to turn back, and it is the match that Pike finds: the first in the order of
+   priority of all that are complete. So Walk also gives the groups. Nothing turns in a circle at one position, since a turn of a repeat that
+   consumed nothing leaves it.
+
+   Pike may read far beyond a match before it knows that a way with a higher priority fails, and the next search reads the same again.
+   Trail counts that. After more than one length of the text, the rest is marked once, and from then on only Walk is used. So finding every
+   match takes time in proportion to the text. *)
+PROCEDURE Look(program: Program; text: STRING; from: INTEGER; whole: BOOLEAN; want: INTEGER; VAR trail: Trail; VAR place: Place;
+               VAR code: ARRAY OF Instr; VAR raw: ARRAY OF BYTE;
+               VAR mark, undo, old, list, begun, head, link, home, slot: ARRAY OF INTEGER; VAR bits: ARRAY OF BYTE): BOOLEAN;
+VAR
+  length, stamp, now, next, live, added, width, at: INTEGER; linked, found: BOOLEAN;
+  page: ARRAY Page OF BYTE; filled: INTEGER;
+  start: INTEGER;               (* of the thread that Follow moves *)
+  ch: CHAR; marks: Marks;
+
+  PROCEDURE Number(at, bytes: INTEGER): INTEGER;
+  VAR i, x: INTEGER;
+  BEGIN
+    x := 0;
+    FOR i := bytes - 1 TO 0 BY -1 DO x := 256 * x + raw[at + i] END;
+    RETURN x
+  END Number;
+
+  PROCEDURE Load;
+  VAR i, p, base: INTEGER;
+  BEGIN
+    raw := program.code; base := 0;
+    FOR i := 0 TO program.count - 1 DO
+      p := i * InstrBytes; code[i].op := raw[p]; code[i].depth := Number(p + 1, 3);
+      code[i].x := Number(p + 4, 4); code[i].y := Number(p + 8, 4);
+      code[i].base := base; base := base + code[i].depth + 1
+    END
+  END Load;
+
+  PROCEDURE WordAt(i: INTEGER): BOOLEAN;
+  VAR yes: BOOLEAN;
+  BEGIN
+    yes := FALSE;
+    IF (i >= 0) & (i < length) THEN yes := IsWord(ORD(text[i])) END;
+    RETURN yes
+  END WordAt;
+
+  (* Does the position instruction op go on at position here? *)
+  PROCEDURE Holds(op, here: INTEGER): BOOLEAN;
+  VAR yes: BOOLEAN;
+  BEGIN
+    IF op = AtStart THEN yes := here = 0
+    ELSIF op = AtEnd THEN yes := here = length
+    ELSIF op = LineStart THEN yes := here = 0; IF ~yes THEN yes := text[here - 1] = "\n" END
+    ELSIF op = LineEnd THEN yes := here = length; IF ~yes THEN yes := text[here] = "\n" END
+    ELSIF op = Boundary THEN yes := WordAt(here - 1) # WordAt(here)
+    ELSE yes := WordAt(here - 1) = WordAt(here) END;
+    RETURN yes
+  END Holds;
+
+  (* Does the instruction take ch? *)
+  PROCEDURE Accepts(pc: INTEGER): BOOLEAN;
+  VAR low, high, mid: INTEGER; yes: BOOLEAN;
+  BEGIN
+    IF code[pc].op = Char THEN yes := (ORD(ch) = code[pc].x) OR (ORD(ch) = code[pc].y)
+    ELSIF code[pc].op = Any THEN yes := ORD(ch) # 10
+    ELSE
+      low := code[pc].x; high := low + code[pc].y; yes := FALSE;
+      WHILE (low < high) & ~yes DO
+        mid := (low + high) DIV 2;
+        IF ch < program.sets[2*mid] THEN high := mid
+        ELSIF ch > program.sets[2*mid+1] THEN low := mid + 1
+        ELSE yes := TRUE END
+      END
+    END;
+    RETURN yes
+  END Accepts;
+
+  (* The state in which a thread of this level reaches pc. *)
+  PROCEDURE State(pc, level: INTEGER): INTEGER;
+  BEGIN
+    IF (level > code[pc].depth) OR (code[pc].op <= Accept) THEN level := code[pc].depth END;
+    RETURN code[pc].base + level
+  END State;
+
+  PROCEDURE Swap;
+  VAR k: INTEGER;
+  BEGIN
+    k := now; now := next; next := k; live := added
+  END Swap;
+
+  (* Follow everything that consumes nothing from pc, at text position here, and append the consuming instructions reached to the list at next. *)
+  PROCEDURE Follow(pc, level, here: INTEGER);
+  VAR top, state, op: INTEGER; going: BOOLEAN;
+  BEGIN
+    top := 0; going := TRUE;
+    REPEAT
+      WHILE going DO
+        op := code[pc].op; state := State(pc, level); level := state - code[pc].base;
+        IF mark[state] = stamp THEN going := FALSE
+        ELSE
+          mark[state] := stamp;
+          IF op <= Accept THEN list[next + added] := pc; begun[next + added] := start; INC(added); going := FALSE
+          ELSIF op = Fork THEN undo[top] := code[pc].y; old[top] := level; INC(top); pc := code[pc].x
+          ELSIF op = Jump THEN pc := code[pc].x
+          ELSIF op = Check THEN
+            IF level = code[pc].depth THEN pc := code[pc].x ELSE pc := code[pc].y END
+          ELSIF op = Save THEN INC(pc)
+          ELSE going := Holds(op, here); INC(pc) END
+        END
+      END;
+      IF top > 0 THEN DEC(top); pc := undo[top]; level := old[top]; going := TRUE END
+    UNTIL ~going
+  END Follow;
+
+  PROCEDURE Pike(): BOOLEAN;
+  VAR matched, more: BOOLEAN; pos, i, pc, best: INTEGER;
+  BEGIN
+    matched := FALSE; pos := from; live := 0; more := TRUE; INC(stamp);
+    WHILE more DO
+      (* A new attempt starts here with the lowest priority. *)
+      IF ~matched & (~whole OR (pos = from)) THEN
+        i := next; next := now; added := live; start := pos; Follow(0, 0, pos); live := added; next := i
+      END;
+      added := 0; INC(stamp); i := 0; IF pos < length THEN ch := text[pos] END;
+      WHILE i < live DO
+        pc := list[now + i];
+        IF code[pc].op = Accept THEN
+          IF ~whole OR (pos = length) THEN
+            matched := TRUE; best := begun[now + i]; place.start := best; place.end := pos;
+            live := 0      (* every later thread has a lower priority *)
+          END
+        ELSIF pos < length THEN
+          IF Accepts(pc) THEN start := begun[now + i]; Follow(pc + 1, code[pc].depth, pos + 1) END
+        END;
+        INC(i)
+      END;
+      Swap; INC(pos);
+      more := (pos <= length) & ~(matched & (want = Existence)) & ((live > 0) OR (~matched & ~whole))
+    END;
+    IF matched THEN trail.wasted := trail.wasted + (pos - 1 - place.end) END;
+    RETURN matched
+  END Pike;
+
+  (* ---- Marks ---- *)
+
+  (* For each state list the states that go on to it without consuming anything. An entry of link belongs to state number DIV 2. *)
+  PROCEDURE Link;
+  VAR pc, level, op: INTEGER;
+
+    PROCEDURE Edge(way, target: INTEGER);
+    VAR edge, state: INTEGER;
+    BEGIN
+      edge := 2 * (code[pc].base + level) + way; state := State(target, level); link[edge] := head[state]; head[state] := edge + 1
+    END Edge;
+
+  BEGIN
+    FOR pc := 0 TO program.count - 1 DO
+      op := code[pc].op;
+      FOR level := 0 TO code[pc].depth DO
+        home[code[pc].base + level] := pc;
+        IF op = Fork THEN Edge(0, code[pc].x); Edge(1, code[pc].y)
+        ELSIF op = Jump THEN Edge(0, code[pc].x)
+        ELSIF op = Check THEN
+          IF level = code[pc].depth THEN Edge(0, code[pc].x) ELSE Edge(0, code[pc].y) END
+        ELSIF op > Accept THEN Edge(0, pc + 1) END
+      END
+    END;
+    linked := TRUE
+  END Link;
+
+  PROCEDURE Add(state: INTEGER);
+  BEGIN
+    IF mark[state] # stamp THEN mark[state] := stamp; list[next + added] := state; INC(added) END
+  END Add;
+
+  (* Make the set for position here from the one behind it. *)
+  PROCEDURE Back(here: INTEGER);
+  VAR i, pc, state, edge, op: INTEGER;
+  BEGIN
+    added := 0; INC(stamp);
+    IF ~marks.exact OR (here = marks.high) THEN Add(program.size - 1) END;
+    IF here < marks.high THEN
+      ch := text[here];
+      FOR i := 0 TO live - 1 DO
+        state := list[now + i]; pc := home[state] - 1;
+        IF pc >= 0 THEN
+          IF (code[pc].op < Accept) & (state = State(pc + 1, code[pc].depth)) THEN
+            IF Accepts(pc) THEN Add(State(pc, 0)) END
+          END
+        END
+      END
+    END;
+    i := 0;
+    WHILE i < added DO
+      edge := head[list[next + i]];
+      WHILE edge # 0 DO
+        state := (edge - 1) DIV 2; edge := link[edge - 1]; op := code[home[state]].op;
+        IF op < AtStart THEN Add(state) ELSIF Holds(op, here) THEN Add(state) END
+      END;
+      INC(i)
+    END;
+    Swap
+  END Back;
+
+  PROCEDURE Flush(VAR out: BYTES);
+  VAR part: BYTES; s: INTEGER;
+  BEGIN
+    s := M.Freeze(page, filled, part); ASSERT(s = M.Ok); out := out + part; filled := 0
+  END Flush;
+
+  PROCEDURE PutSet(VAR out: BYTES);
+  VAR i, state: INTEGER;
+  BEGIN
+    FOR i := 0 TO live - 1 DO state := list[now + i]; bits[state DIV 8] := bits[state DIV 8] + LSL(1, state MOD 8) END;
+    FOR i := 0 TO width - 1 DO
+      IF filled = LEN(page) THEN Flush(out) END;
+      page[filled] := bits[i]; bits[i] := 0; INC(filled)
+    END
+  END PutSet;
+
+  (* Make the sets of a block, from the first set of the next one. While all blocks are made, that is the set in list, and only the first set
+     of each is kept. *)
+  PROCEDURE Fill(block: INTEGER; all: BOOLEAN);
+  VAR here, low, top, last, i, k, x, at: INTEGER; empty: BYTES;
+  BEGIN
+    IF ~linked THEN Link END;
+    last := (marks.high - marks.low) DIV marks.step; low := marks.low + block * marks.step; top := low + marks.step - 1;
+    IF block = last THEN top := marks.high; live := 0
+    ELSIF ~all THEN
+      live := 0; at := (last - block - 1) * width;
+      FOR i := 0 TO width - 1 DO
+        x := marks.far[at + i];
+        FOR k := 0 TO 7 DO IF ODD(ASR(x, k)) THEN list[now + live] := 8 * i + k; INC(live) END END   (* LIMITS.md#widths *)
+      END
+    END;
+    marks.near := empty; marks.block := block;
+    FOR here := top TO low BY -1 DO
+      Back(here); IF ~all OR (block = 0) THEN PutSet(marks.near) END
+    END;
+    Flush(marks.near);
+    IF all & (block > 0) THEN PutSet(marks.far); Flush(marks.far) END
+  END Fill;
+
+  PROCEDURE MakeMarks(low, high: INTEGER; exact: BOOLEAN);
+  VAR block: INTEGER; empty: BYTES;
+  BEGIN
+    marks.low := low; marks.high := high; marks.exact := exact; marks.far := empty; marks.step := 1;
+    IF exact THEN marks.step := Short END;   (* most matches are short, and one block is made only once *)
+    WHILE marks.step * marks.step < high - low + 1 DO INC(marks.step) END;
+    FOR block := (high - low) DIV marks.step TO 0 BY -1 DO Fill(block, TRUE) END
+  END MakeMarks;
+
+  PROCEDURE Marked(here, state: INTEGER): BOOLEAN;
+  VAR block, top, x: INTEGER;
+  BEGIN
+    block := (here - marks.low) DIV marks.step; IF block # marks.block THEN Fill(block, FALSE) END;
+    top := marks.low + (block + 1) * marks.step - 1; IF top > marks.high THEN top := marks.high END;
+    x := marks.near[(top - here) * width + state DIV 8];
+    RETURN ODD(ASR(x, state MOD 8))
+  END Marked;
+
+  PROCEDURE Walk(from: INTEGER);
+  VAR pc, level, pos, op, i, k, x: INTEGER; empty: BYTES;
+  BEGIN
+    pc := 0; level := 0; pos := from; op := code[0].op;
+    WHILE op # Accept DO
+      level := State(pc, level) - code[pc].base;
+      IF op < Accept THEN INC(pos); INC(pc)
+      ELSIF op = Fork THEN
+        IF Marked(pos, State(code[pc].x, level)) THEN pc := code[pc].x ELSE pc := code[pc].y END
+      ELSIF op = Jump THEN pc := code[pc].x
+      ELSIF op = Check THEN
+        IF level = code[pc].depth THEN pc := code[pc].x ELSE pc := code[pc].y END
+      ELSIF op = Save THEN slot[code[pc].x] := pos + 1; INC(pc)
+      ELSE INC(pc) END;
+      op := code[pc].op
+    END;
+    place.start := from; place.end := pos; place.slots := empty;
+    IF want = AllGroups THEN
+      FOR i := 2 TO 2 * program.groups + 1 DO   (* LIMITS.md#groups-in-a-match *)
+        x := slot[i]; IF filled + 8 > LEN(page) THEN Flush(place.slots) END;   (* LIMITS.md#widths *)
+        FOR k := 1 TO 8 DO page[filled] := x MOD 256; x := x DIV 256; INC(filled) END   (* LIMITS.md#widths *)
+      END;
+      IF filled > 0 THEN Flush(place.slots) END
+    END
+  END Walk;
+
+BEGIN
+  Load; length := LEN(text); width := (program.size + 7) DIV 8; next := program.size;
+  IF ~trail.marked & (trail.wasted > length) THEN MakeMarks(from, length, FALSE); trail.marks := marks; trail.marked := TRUE END;
+  IF trail.marked THEN
+    marks := trail.marks; at := from;
+    WHILE (at <= length) & ~Marked(at, State(0, 0)) DO INC(at) END;
+    found := at <= length; IF found THEN Walk(at) END;
+    trail.marks := marks
+  ELSE
+    found := Pike();
+    IF found & (want = AllGroups) & (program.groups > 0) THEN MakeMarks(place.start, place.end, TRUE); Walk(place.start) END
+  END;
+  RETURN found
+END Look;
+
+(* Four sizes of working storage, so that a small pattern does not pay for the largest. *)
+PROCEDURE LookTiny(program: Program; text: STRING; from: INTEGER; whole: BOOLEAN; want: INTEGER; VAR trail: Trail; VAR place: Place): BOOLEAN;
+VAR code: ARRAY Tiny OF Instr; raw: ARRAY InstrBytes * Tiny OF BYTE; mark, undo, old, head, home: ARRAY Tiny OF INTEGER;
+    list, begun, link, slot: ARRAY 2 * Tiny OF INTEGER; bits: ARRAY Tiny OF BYTE;   (* LIMITS.md#two-for-each-state *)
+BEGIN
+  RETURN Look(program, text, from, whole, want, trail, place, code, raw, mark, undo, old, list, begun, head, link, home, slot, bits)
+END LookTiny;
+
+PROCEDURE LookMiddle(program: Program; text: STRING; from: INTEGER; whole: BOOLEAN; want: INTEGER; VAR trail: Trail; VAR place: Place): BOOLEAN;
+VAR code: ARRAY Middle OF Instr; raw: ARRAY InstrBytes * Middle OF BYTE; mark, undo, old, head, home: ARRAY Middle OF INTEGER;
+    list, begun, link, slot: ARRAY 2 * Middle OF INTEGER; bits: ARRAY Middle OF BYTE;   (* LIMITS.md#two-for-each-state *)
+BEGIN
+  RETURN Look(program, text, from, whole, want, trail, place, code, raw, mark, undo, old, list, begun, head, link, home, slot, bits)
+END LookMiddle;
+
+PROCEDURE LookUsual(program: Program; text: STRING; from: INTEGER; whole: BOOLEAN; want: INTEGER; VAR trail: Trail; VAR place: Place): BOOLEAN;
+VAR code: ARRAY Usual OF Instr; raw: ARRAY InstrBytes * Usual OF BYTE; mark, undo, old, head, home: ARRAY Usual OF INTEGER;
+    list, begun, link, slot: ARRAY 2 * Usual OF INTEGER; bits: ARRAY Usual OF BYTE;   (* LIMITS.md#two-for-each-state *)
+BEGIN
+  RETURN Look(program, text, from, whole, want, trail, place, code, raw, mark, undo, old, list, begun, head, link, home, slot, bits)
+END LookUsual;
+
+PROCEDURE LookMost(program: Program; text: STRING; from: INTEGER; whole: BOOLEAN; want: INTEGER; VAR trail: Trail; VAR place: Place): BOOLEAN;
+VAR code: ARRAY MostStates OF Instr; raw: ARRAY InstrBytes * MostStates OF BYTE; mark, undo, old, head, home: ARRAY MostStates OF INTEGER;
+    list, begun, link, slot: ARRAY 2 * MostStates OF INTEGER; bits: ARRAY MostStates OF BYTE;   (* LIMITS.md#two-for-each-state *)
+BEGIN
+  RETURN Look(program, text, from, whole, want, trail, place, code, raw, mark, undo, old, list, begun, head, link, home, slot, bits)
+END LookMost;
+
+(* A program that was never compiled has format 0 and matches nothing. *)
+PROCEDURE Search(program: Program; text: STRING; from: INTEGER; whole: BOOLEAN; want: INTEGER; VAR trail: Trail; VAR place: Place): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN
+  IF (program.format # Format) OR (from < 0) OR (from > LEN(text)) THEN found := FALSE
+  ELSIF program.size <= Tiny THEN found := LookTiny(program, text, from, whole, want, trail, place)
+  ELSIF program.size <= Middle THEN found := LookMiddle(program, text, from, whole, want, trail, place)
+  ELSIF program.size <= Usual THEN found := LookUsual(program, text, from, whole, want, trail, place)
+  ELSE found := LookMost(program, text, from, whole, want, trail, place) END;
+  RETURN found
+END Search;
+
+PROCEDURE Locate(program: Program; text: STRING; from: INTEGER; whole: BOOLEAN; VAR trail: Trail; VAR m: Match): BOOLEAN;
+VAR place: Place; found: BOOLEAN;
+BEGIN
+  found := Search(program, text, from, whole, AllGroups, trail, place);
+  IF found THEN
+    m.text := text; m.program := program; m.known := program.groups + 1; m.place := place; m.trail := trail;
+    m.start := place.start; m.count := place.end - place.start
+  END;
+  RETURN found
+END Locate;
+
+(* ---- Matching ---- *)
+
+(*! do you want to check an input, and not only find something in it? *)
+(** Whether the pattern matches the whole text. *)
+PROCEDURE Matches*(program: Program; text: STRING): BOOLEAN;
+VAR trail: Trail; place: Place;
+BEGIN
+  RETURN Search(program, text, 0, TRUE, Existence, trail, place)
+END Matches;
+
+(** Whether the pattern matches anywhere in the text. *)
+PROCEDURE Contains*(program: Program; text: STRING): BOOLEAN;
+VAR trail: Trail; place: Place;
+BEGIN
+  RETURN Search(program, text, 0, FALSE, Existence, trail, place)
+END Contains;
+
+(** As `Matches`, and m gives the groups. m is unchanged when the result is FALSE. *)
+PROCEDURE MatchWhole*(program: Program; text: STRING; VAR m: Match): BOOLEAN;
+VAR trail: Trail;
+BEGIN
+  RETURN Locate(program, text, 0, TRUE, trail, m)
+END MatchWhole;
+
+(** Find the first match that starts at from or later. `^` and `\b` still look at the text before from. m is unchanged when there is none, or
+    when from is not a position of the text. To go through all matches call `FindNext` and not `Find` again: only then the time stays in proportion to the
+    text for every pattern. *)
+PROCEDURE Find*(program: Program; text: STRING; from: INTEGER; VAR m: Match): BOOLEAN;
+VAR trail: Trail;
+BEGIN
+  RETURN Locate(program, text, from, FALSE, trail, m)
+END Find;
+
+(* Where to look after a match: at its end, or one scalar further if it was empty. *)
+PROCEDURE After(place: Place): INTEGER;
+VAR from: INTEGER;
+BEGIN
+  from := place.end;
+  IF place.start = place.end THEN INC(from) END;
+  RETURN from
+END After;
+
+(** Find the match after m, in the text that m came from. It starts at the end of m or later, and at least one character further if m was
+    empty. m is unchanged when there is none. *)
+PROCEDURE FindNext*(program: Program; VAR m: Match): BOOLEAN;
+VAR found: BOOLEAN; trail, fresh: Trail;
+BEGIN
+  found := FALSE;
+  IF m.known > 0 THEN
+    trail := m.trail;
+    (* What was learned with another pattern says nothing about this one. *)
+    IF trail.marked THEN
+      IF (program.code # m.program.code) OR (program.sets # m.program.sets) THEN trail := fresh END
+    END;
+    found := Locate(program, m.text, After(m.place), FALSE, trail, m)
+  END;
+  RETURN found
+END FindNext;
+
+(* ---- Groups ---- *)
+
+PROCEDURE Slice(text: STRING; start, end: INTEGER): STRING;
+VAR part: STRING;
+BEGIN
+  ASSERT(Text.Substr(text, start, end - start, part));
+  RETURN part
+END Slice;
+
+(* Where group n matched, or -1 as start. *)
+PROCEDURE Bounds(place: Place; n: INTEGER; VAR start, end: INTEGER);
+
+  PROCEDURE Slot(at: INTEGER): INTEGER;
+  VAR i, x: INTEGER;
+  BEGIN
+    x := 0;
+    FOR i := 7 TO 0 BY -1 DO x := 256 * x + place.slots[8 * at + i] END;
+    RETURN x - 1
+  END Slot;
+
+BEGIN
+  IF n = 0 THEN start := place.start; end := place.end ELSE start := Slot(2 * n - 2); end := Slot(2 * n - 1) END
+END Bounds;
+
+(** The text of group n; group 0 is the whole match. A group that took no part gives the empty text, and `Span` tells the two apart.
+    Traps if the pattern has no group n, or if m holds no match. *)
+PROCEDURE Group*(m: Match; n: INTEGER): STRING;
+VAR part: STRING; start, end: INTEGER;
+BEGIN
+  ASSERT((n >= 0) & (n < m.known));
+  Bounds(m.place, n, start, end); IF start >= 0 THEN part := Slice(m.text, start, end) END;
+  RETURN part
+END Group;
+
+(** The text of the group that is written `(?<name>...)`. Traps if the pattern has no such group, or if m holds no match. *)
+PROCEDURE GroupNamed*(m: Match; name: STRING): STRING;
+BEGIN
+  RETURN Group(m, Named(m.program.names, name))
+END GroupNamed;
+
+(** Where group n matched. FALSE, with start and count unchanged, if it took no part, if the pattern has no such group, or if m holds no
+    match. *)
+PROCEDURE Span*(m: Match; n: INTEGER; VAR start, count: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; first, last: INTEGER;
+BEGIN
+  ok := (n >= 0) & (n < m.known);
+  IF ok THEN Bounds(m.place, n, first, last); ok := first >= 0 END;
+  IF ok THEN start := first; count := last - first END;
+  RETURN ok
+END Span;
+
+(* ---- Replace and split ---- *)
+
+(* Read the reference at the $ at i. Group is -1 for $$. Move i past the reference. *)
+PROCEDURE Reference(program: Program; with: STRING; VAR i, group: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; c, start: INTEGER;
+
+  PROCEDURE At(k: INTEGER): INTEGER;
+  VAR c: INTEGER;
+  BEGIN
+    c := -1;
+    IF k < LEN(with) THEN c := ORD(with[k]) END;
+    RETURN c
+  END At;
+
+BEGIN
+  c := At(i + 1); group := -1; ok := TRUE;
+  IF c = 36 THEN i := i + 2
+  ELSIF IsDigit(c) THEN group := c - 48; i := i + 2; ok := ~IsDigit(At(i))
+  ELSIF c = 123 THEN
+    i := i + 2; ok := IsDigit(At(i)); group := 0; start := i;
+    WHILE IsDigit(At(i)) DO
+      IF group < HugeCount THEN group := 10 * group + At(i) - 48 END;
+      INC(i)
+    END;
+    IF ~ok THEN
+      WHILE IsWord(At(i)) DO INC(i) END;
+      group := GroupIndex(program, Slice(with, start, i)); ok := group > 0
+    END;
+    ok := ok & (At(i) = 125); INC(i)
+  ELSE ok := FALSE END;
+  RETURN ok
+END Reference;
+
+(* Check the replacement and write every reference in it as a number, so that names are looked up only once. *)
+PROCEDURE Numbered(program: Program; with: STRING; VAR plain: STRING): BOOLEAN;
+VAR b: B.Builder; i, start, group: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := 0; ok := TRUE; ASSERT(B.Init(b, Unlimited));
+  WHILE ok & (i < LEN(with)) DO
+    start := i;
+    WHILE (i < LEN(with)) & (with[i] # "$") DO INC(i) END;
+    ASSERT(B.Append(b, Slice(with, start, i)));
+    IF i < LEN(with) THEN
+      ok := Reference(program, with, i, group) & (group <= Groups(program));
+      IF ok & (group < 0) THEN ASSERT(B.Append(b, "$$"))
+      ELSIF ok THEN ASSERT(B.Append(b, "${" + Text.FromInt(group) + "}")) END
+    END
+  END;
+  IF ok THEN plain := B.Snapshot(b) END;
+  RETURN ok
+END Numbered;
+
+(* Append the replacement for one match. The replacement is already known to be valid. *)
+PROCEDURE Expand(program: Program; text, with: STRING; place: Place; VAR b: B.Builder): BOOLEAN;
+VAR i, first, group, start, end: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := 0; ok := TRUE;
+  WHILE ok & (i < LEN(with)) DO
+    first := i;
+    WHILE (i < LEN(with)) & (with[i] # "$") DO INC(i) END;
+    IF i > first THEN ok := B.Append(b, Slice(with, first, i)) END;
+    IF ok & (i < LEN(with)) THEN
+      ASSERT(Reference(program, with, i, group));
+      IF group < 0 THEN ok := B.Append(b, "$")
+      ELSE Bounds(place, group, start, end); IF start >= 0 THEN ok := B.Append(b, Slice(text, start, end)) END END
+    END
+  END;
+  RETURN ok
+END Expand;
+
+(** Replace every match. In with, `$0` to `$9`, `${10}` and `${name}` are groups, and `$$` is a dollar sign: double each `$` of a text that you do
+    not control. result is unchanged unless the status is `Ok`: `BadReplacement` for a wrong reference, `TooLarge` for a result over
+    `maxResultBytes`. *)
+PROCEDURE Replace*(program: Program; text, with: STRING; VAR result: STRING): INTEGER;
+VAR status, copied, from, most: INTEGER; place: Place; trail: Trail; b: B.Builder; plain: STRING; ok: BOOLEAN; want: INTEGER;
+BEGIN
+  status := Ok; most := Unlimited; IF program.format = Format THEN most := program.maxResult END;
+  IF most < 0 THEN most := 0 END;
+  ASSERT(B.Init(b, most)); ok := Numbered(program, with, plain);
+  IF ~ok THEN status := BadReplacement END;
+  copied := 0; from := 0; want := Bounded;
+  IF Text.Contains(plain, "$") THEN want := AllGroups END;
+  WHILE ok & Search(program, text, from, FALSE, want, trail, place) DO
+    ok := B.Append(b, Slice(text, copied, place.start));
+    IF ok THEN ok := Expand(program, text, plain, place, b) END;
+    copied := place.end; from := After(place)
+  END;
+  IF ok THEN ok := B.Append(b, Slice(text, copied, LEN(text))) END;
+  IF ok THEN result := B.Snapshot(b) ELSIF status = Ok THEN status := TooLarge END;
+  RETURN status
+END Replace;
+
+(** Prepare to read the text between the matches with `NextPiece`. *)
+PROCEDURE Split*(program: Program; text: STRING; VAR pieces: Pieces);
+VAR fresh: Pieces;
+BEGIN
+  fresh.program := program; fresh.text := text; fresh.active := TRUE; pieces := fresh
+END Split;
+
+(** The next piece, or FALSE with piece unchanged after the last one. There is at least one, and a piece can be empty. *)
+PROCEDURE NextPiece*(VAR pieces: Pieces; VAR piece: STRING): BOOLEAN;
+VAR place: Place; given, ready: BOOLEAN;
+BEGIN
+  given := pieces.active; ready := ~given;
+  WHILE ~ready DO
+    IF ~Search(pieces.program, pieces.text, pieces.from, FALSE, Bounded, pieces.trail, place) THEN
+      piece := Slice(pieces.text, pieces.field, LEN(pieces.text)); pieces.active := FALSE; ready := TRUE
+    ELSE
+      pieces.from := After(place);
+      (* An empty match splits only where it leaves text on both sides. *)
+      IF (place.end > place.start) OR (place.start > pieces.field) & (place.start < LEN(pieces.text)) THEN
+        piece := Slice(pieces.text, pieces.field, place.start); pieces.field := place.end; ready := TRUE
+      END
+    END
+  END;
+  RETURN given
+END NextPiece;
+END Regex.

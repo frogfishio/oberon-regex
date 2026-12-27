@@ -1,0 +1,55 @@
+MODULE Main;
+IMPORT Regex, Text;
+
+(* Hostile patterns with many names and in line mode, on long texts. They have to end within seconds. *)
+
+PROCEDURE Repeated(s: STRING; count: INTEGER): STRING;
+VAR result: STRING;
+BEGIN
+  ASSERT(Text.Repeat(s, count, result));
+  RETURN result
+END Repeated;
+
+PROCEDURE Compiled(pattern: STRING; VAR r: Regex.Program);
+VAR options: Regex.Options; at: INTEGER;
+BEGIN
+  Regex.Defaults(options); options.lines := TRUE; ASSERT(Regex.CompileWith(pattern, options, r, at) = Regex.Ok)
+END Compiled;
+
+(* Nothing matches n times the unit, but all of it matches when an x follows. *)
+PROCEDURE Hopeless(pattern, unit: STRING; n: INTEGER);
+VAR r: Regex.Program; m: Regex.Match; text: STRING;
+BEGIN
+  Compiled(pattern, r); text := Repeated(unit, n);
+  ASSERT(~Regex.Matches(r, text)); ASSERT(~Regex.Contains(r, text)); ASSERT(~Regex.Find(r, text, 0, m));
+  ASSERT(Regex.Find(r, text + "x", 0, m)); ASSERT((m.start = 0) & (m.count = LEN(text) + 1))
+END Hopeless;
+
+(* The program with the most names, each inside the one before. *)
+PROCEDURE Nested(count: INTEGER): STRING;
+VAR s: STRING; i: INTEGER;
+BEGIN
+  FOR i := 1 TO count DO s := s + ("(?<n" + Text.FromInt(i) + ">") END;
+  RETURN s + "a" + Repeated("*)", count)
+END Nested;
+
+PROCEDURE main(): INTEGER;
+VAR r: Regex.Program; m: Regex.Match; text, s, name: STRING; n: INTEGER; found: BOOLEAN;
+BEGIN
+  Hopeless("(?<a>(?<b>a*)*)*x", "a", 10000); Hopeless("(^a*$|\\n)*x", "a\n", 5000);
+  Hopeless("(?<all>(^|$|a|\\n)*)*x", "a\n", 5000); Hopeless("(?:(?:^|a|a$|\\n|\\n^)+)+x", "aa\n", 3000);
+  Hopeless(Nested(40) + "*x", "a", 200);
+  (* Every line of a long text, by name. Each search ends at the end of its line. *)
+  Compiled("^(?<key>\\w+)=(?<value>.*)$", r); text := Repeated("key=some value\n", 20000); n := 0;
+  found := Regex.Find(r, text, 0, m);
+  WHILE found DO
+    ASSERT((Regex.GroupNamed(m, "key") = "key") & (Regex.GroupNamed(m, "value") = "some value") & (m.start = 15 * n));
+    INC(n); found := Regex.FindNext(r, m)
+  END;
+  ASSERT(n = 20000);
+  (* The longest names, looked up for every match of a long text. *)
+  name := Repeated("n", 4000); Compiled("(?<" + name + ">a)", r);
+  ASSERT(Regex.Replace(r, Repeated("a", 5000), "${" + name + "}b", s) = Regex.Ok); ASSERT(s = Repeated("ab", 5000));
+  RETURN 0
+END main;
+END Main.

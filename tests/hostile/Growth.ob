@@ -1,0 +1,32 @@
+MODULE Main;
+IMPORT Regex, Text, Process, Con := IO.Console;
+
+(* Growth CASE LENGTH: go through every match of a hostile pattern in a text of this length. growth.sh runs it with two lengths and compares
+   the processor time. *)
+
+PROCEDURE Words(n: INTEGER): STRING;
+VAR s: STRING; i: INTEGER;
+BEGIN
+  s := "w0x"; FOR i := 1 TO n DO s := s + ("|w" + (Text.FromInt(i * 7919 MOD 10007) + "x")) END;
+  RETURN s
+END Words;
+
+PROCEDURE main(): INTEGER;
+VAR name, count, pattern, unit, text, result, piece: STRING; r: Regex.Program; m: Regex.Match; pieces: Regex.Pieces; length, at, found, split: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, name) = Process.Ok); ASSERT(Process.Argument(1, count) = Process.Ok); ASSERT(Text.ParseInt(count, length, at) = 0);
+  unit := "a";
+  IF name = "fall-back" THEN pattern := "a*b|a"
+  ELSIF name = "groups" THEN pattern := "(a)*b|(a)"
+  ELSIF name = "nested" THEN pattern := "(a*)*b|a"
+  ELSIF name = "optional" THEN pattern := "(?:a?){50}a{50}b|a"
+  ELSIF name = "words" THEN pattern := Words(60) + "|.*!|w"; unit := "w12 w791 w7919x and more text "
+  ELSE ASSERT(FALSE) END;
+  ASSERT(Regex.Compile(pattern, r, at) = Regex.Ok); ASSERT(Text.Repeat(unit, length DIV LEN(unit), text));
+  IF Regex.Find(r, text, 0, m) THEN REPEAT INC(found) UNTIL ~Regex.FindNext(r, m) END;
+  ASSERT(Regex.Replace(r, text, "", result) = Regex.Ok); ASSERT(LEN(result) < LEN(text));
+  Regex.Split(r, text, pieces); WHILE Regex.NextPiece(pieces, piece) DO INC(split) END; ASSERT(split = found + 1);
+  at := Con.PrintLine(name + " " + count + ": " + Text.FromInt(found) + " matches");
+  RETURN 0
+END main;
+END Main.

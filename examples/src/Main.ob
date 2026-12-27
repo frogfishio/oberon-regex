@@ -1,0 +1,36 @@
+MODULE Main;
+IMPORT Regex, Con := IO.Console;
+
+(* Patterns are easiest to write as "..."::raw, where a backslash is just a backslash. *)
+PROCEDURE main(): INTEGER;
+CONST Dates = "(?<year>\d{4})-(?<month>\d\d)-(?<day>\d\d)"::raw;
+VAR date, comma: Regex.Program; m: Regex.Match; pieces: Regex.Pieces;
+    text, piece, result: STRING; at, status: INTEGER; found: BOOLEAN;
+BEGIN
+  status := Regex.Compile(Dates, date, at);
+  IF status # Regex.Ok THEN status := Con.ErrorLine(Regex.Explain(Dates))
+  ELSE
+    ASSERT(Regex.Matches(date, "2026-12-26"));
+
+    text := "Opened 2026-01-05, closed 2026-12-26.";
+    found := Regex.Find(date, text, 0, m);
+    WHILE found DO
+      status := Con.PrintLine("year " + Regex.GroupNamed(m, "year") + " in " + Regex.Group(m, 0));
+      found := Regex.FindNext(date, m)
+    END;
+
+    status := Regex.Replace(date, text, "${day}/${month}/${year}", result);
+    ASSERT(result = "Opened 05/01/2026, closed 26/12/2026.");
+    status := Con.PrintLine(result);
+
+    status := Regex.Compile("\s*,\s*"::raw, comma, at);
+    Regex.Split(comma, "red , green,blue", pieces);
+    WHILE Regex.NextPiece(pieces, piece) DO status := Con.PrintLine(piece) END
+  END;
+
+  status := Regex.Compile("(open", date, at);
+  ASSERT((status = Regex.Syntax) & (at = 0));
+  status := Con.PrintLine(Regex.Explain("(open"));
+  RETURN 0
+END main;
+END Main.

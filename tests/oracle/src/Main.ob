@@ -1,0 +1,154 @@
+MODULE Main;
+IMPORT Regex, Random, Text, Con := IO.Console, Cases, Make, Model;
+
+(* Three sources of answers. Cases holds 2000 that Python's re gave. Model is a second matcher, which first has to
+   agree with those 2000 too. Then the library and Model are compared on random cases with names, line mode and line feeds.
+   An answer is written whole¦matches¦replaced¦pieces¦. Whole is the spans of MatchWhole, or - when it fails. Matches holds
+   the spans of every match. A span is start:end, or - for a group that took no part. Groups are joined by commas,
+   matches by spaces. Replaced is the result of Replace, and pieces those of Split, joined by a vertical ellipsis. *)
+CONST Seed = 20261226; Count = 4000; Costly = "[^\u{E000}]*\u{E000}|";
+
+PROCEDURE Spans(m: Regex.Match; groups: INTEGER): STRING;
+VAR s: STRING; g, start, count: INTEGER;
+BEGIN
+  FOR g := 0 TO groups DO
+    IF g > 0 THEN s := s + "," END;
+    IF Regex.Span(m, g, start, count) THEN s := s + (Text.FromInt(start) + ":" + Text.FromInt(start + count))
+    ELSE s := s + "-" END
+  END;
+  RETURN s
+END Spans;
+
+(* Reading by name gives what reading by number gives. *)
+PROCEDURE NamesAgree(r: Regex.Program; m: Regex.Match; names: Model.Names): BOOLEAN;
+VAR g: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  FOR g := 1 TO Regex.Groups(r) DO
+    IF LEN(names[g]) > 0 THEN
+      IF Regex.GroupIndex(r, names[g]) # g THEN ok := FALSE
+      ELSIF Regex.GroupNamed(m, names[g]) # Regex.Group(m, g) THEN ok := FALSE END
+    END
+  END;
+  RETURN ok & (Regex.GroupIndex(r, "absent") = -1) & (Regex.GroupIndex(r, "") = -1)
+END NamesAgree;
+
+PROCEDURE Answer(r: Regex.Program; text, with: STRING; names: Model.Names): STRING;
+VAR got, s: STRING; m: Regex.Match; pieces: Regex.Pieces; found: BOOLEAN; status: INTEGER;
+BEGIN
+  IF Regex.MatchWhole(r, text, m) THEN got := Spans(m, Regex.Groups(r)) ELSE got := "-" END;
+  ASSERT(Regex.Matches(r, text) = (got # "-"));
+  found := Regex.Find(r, text, 0, m); got := got + "¦";
+  ASSERT(Regex.Contains(r, text) = found);
+  IF ~found THEN got := got + "-" END;
+  WHILE found DO
+    IF ~NamesAgree(r, m, names) THEN got := got + "names " END;
+    got := got + Spans(m, Regex.Groups(r)); found := Regex.FindNext(r, m);
+    IF found THEN got := got + " " END
+  END;
+  status := Regex.Replace(r, text, with, s); ASSERT(status = Regex.Ok);
+  got := got + ("¦" + s + "¦"); Regex.Split(r, text, pieces); found := FALSE;
+  WHILE Regex.NextPiece(pieces, s) DO
+    IF found THEN got := got + "⋮" END;
+    got := got + s; found := TRUE
+  END;
+  RETURN got + "¦"
+END Answer;
+
+PROCEDURE Same(what, pattern, text, want, got: STRING): BOOLEAN;
+VAR status: INTEGER;
+BEGIN
+  IF got # want THEN
+    status := Con.ErrorLine(what + ": " + pattern + "\non:   " + text + "\nwant: " + want + "\ngot:  " + got)
+  END;
+  RETURN got = want
+END Same;
+
+PROCEDURE Cut(VAR line: STRING): STRING;
+VAR field, rest: STRING;
+BEGIN
+  ASSERT(Text.Cut(line, "¦", field, rest)); line := rest;
+  RETURN field
+END Cut;
+
+(* One line of Cases: pattern¦text¦answer, with ~ for a line feed, and an i at the end if case is ignored. *)
+PROCEDURE Recorded(line: STRING): BOOLEAN;
+VAR rest, pattern, text, with, got: STRING; r: Regex.Program; names: Model.Names;
+    at, status, groups: INTEGER; anyCase, ok: BOOLEAN;
+BEGIN
+  ASSERT(Text.Replace(line, "~", "\n", rest)); anyCase := Text.RemoveSuffix(rest, "¦i", got);
+  IF anyCase THEN rest := got + "¦" END;
+  pattern := Cut(rest); text := Cut(rest);
+  IF anyCase THEN status := Regex.CompileAnyCase(pattern, r, at) ELSE status := Regex.Compile(pattern, r, at) END;
+  IF status = Regex.Ok THEN
+    with := "<$0>"; IF Regex.Groups(r) > 0 THEN with := "<$0>$1" END;
+    ASSERT(Model.Answer(pattern, text, with, anyCase, FALSE, got, groups, names));
+    ok := Same("model", pattern, text, rest, got) & Same("library", pattern, text, rest, Answer(r, text, with, names))
+  ELSE ok := Same("library", pattern, text, rest, Regex.Explain(pattern)) END;
+  RETURN ok
+END Recorded;
+
+PROCEDURE RecordedFaults(): INTEGER;
+VAR i, bad, total: INTEGER; scan: Text.LineScanner; line: STRING;
+BEGIN
+  bad := 0; total := 0;
+  FOR i := 0 TO Cases.Blocks - 1 DO
+    Text.Lines(Cases.Block(i), scan);
+    WHILE Text.NextLine(scan, line) DO
+      INC(total); IF ~Recorded(line) THEN INC(bad) END
+    END
+  END;
+  ASSERT(total = 2000);
+  RETURN bad
+END RecordedFaults;
+
+PROCEDURE RandomFaults(): INTEGER;
+VAR s: Random.State; r, plain: Regex.Program; options: Regex.Options; names: Model.Names;
+    bad, total, skipped, onLines, byName, at, status, groups, g: INTEGER; far: Regex.Program; long, pattern, text, with, want, got: STRING;
+BEGIN
+  bad := 0; total := 0; skipped := 0; onLines := 0; byName := 0; Random.Seed(s, Seed); Regex.Defaults(options);
+  WHILE total < Count DO
+    options.anyCase := Make.Draw(s, 4) = 0; options.lines := Make.Draw(s, 3) > 0;
+    REPEAT pattern := Make.Pattern(s, 1 + Make.Draw(s, 4), options.anyCase, options.lines) UNTIL LEN(pattern) <= 90;
+    text := Make.Line(s, options.anyCase, options.lines);
+    status := Regex.CompileWith(pattern, options, r, at);
+    with := "<$0>"; IF (status = Regex.Ok) & (Regex.Groups(r) > 0) THEN with := "<$0>$1$$${" + Text.FromInt(Regex.Groups(r)) + "}" END;
+    IF status = Regex.TooLarge THEN INC(skipped)
+    ELSIF status # Regex.Ok THEN INC(bad); INC(total); ASSERT(~Same("refused", pattern, text, "", Regex.Explain(pattern)))
+    ELSIF ~Model.Answer(pattern, text, with, options.anyCase, options.lines, want, groups, names) THEN INC(skipped)
+    ELSE
+      (* Now that the names are known, use one in the replacement. *)
+      g := groups; WHILE (g > 0) & (LEN(names[g]) = 0) DO DEC(g) END;
+      IF g > 0 THEN
+        INC(byName); with := with + ("${" + names[g] + "}");
+        ASSERT(Model.Answer(pattern, text, with, options.anyCase, options.lines, want, groups, names))
+      END;
+      INC(total); got := Answer(r, text, with, names);
+      IF (groups # Regex.Groups(r)) OR ~Same("library", pattern, text, want, got) THEN INC(bad) END;
+      (* An alternative in front that reads to the end of the text and always fails changes no answer. After a few matches the library finds
+         the rest from the marks that it makes for such patterns. The longer text has more of them. *)
+      ASSERT(Regex.CompileWith(Costly + pattern, options, far, at) = Regex.Ok);
+      long := text + (Make.Line(s, options.anyCase, options.lines) + (text + Make.Line(s, options.anyCase, options.lines)));
+      IF ~Same("costly", pattern, text, got, Answer(far, text, with, names)) THEN INC(bad)
+      ELSIF ~Same("costly", pattern, long, Answer(r, long, with, names), Answer(far, long, with, names)) THEN INC(bad) END;
+      IF options.lines THEN
+        options.lines := FALSE; ASSERT(Regex.CompileWith(pattern, options, plain, at) = Regex.Ok);
+        IF Answer(plain, text, with, names) # got THEN INC(onLines) END
+      END
+    END
+  END;
+  (* The comparison says something only if few cases are skipped, and names and line mode matter in many. *)
+  status := Con.PrintLine(Text.FromInt(total) + " cases, " + Text.FromInt(skipped) + " skipped, " + Text.FromInt(byName)
+    + " with names, " + Text.FromInt(onLines) + " where line mode matters");
+  ASSERT((skipped < Count DIV 20) & (byName > Count DIV 10) & (onLines > Count DIV 10));
+  RETURN bad
+END RandomFaults;
+
+PROCEDURE main(): INTEGER;
+VAR bad: INTEGER;
+BEGIN
+  bad := RecordedFaults() + RandomFaults();
+  ASSERT(bad = 0);
+  RETURN 0
+END main;
+END Main.

@@ -1,0 +1,379 @@
+MODULE Main;
+IMPORT Regex, Text;
+
+(* Expected values here are worked out by hand from the README. tests/oracle holds the comparison with other matchers. *)
+
+PROCEDURE Bad(pattern: STRING; status, at: INTEGER): BOOLEAN;
+VAR r: Regex.Program; where, got: INTEGER;
+BEGIN
+  (* The old program and its groups must survive the failure. *)
+  ASSERT(Regex.Compile("(k)(e)pt", r, where) = Regex.Ok); ASSERT(where = -1);
+  got := Regex.Compile(pattern, r, where);
+  ASSERT(Regex.Matches(r, "kept") & (Regex.Groups(r) = 2));
+  RETURN (got = status) & (where = at)
+END Bad;
+
+PROCEDURE Syntax(pattern: STRING; at: INTEGER): BOOLEAN;
+RETURN Bad(pattern, Regex.Syntax, at)
+END Syntax;
+
+PROCEDURE Unsupported(pattern: STRING; at: INTEGER): BOOLEAN;
+RETURN Bad(pattern, Regex.Unsupported, at)
+END Unsupported;
+
+PROCEDURE TooLarge(pattern: STRING; at: INTEGER): BOOLEAN;
+RETURN Bad(pattern, Regex.TooLarge, at)
+END TooLarge;
+
+PROCEDURE Whole(pattern, text: STRING): BOOLEAN;
+VAR r: Regex.Program; at, status: INTEGER;
+BEGIN
+  status := Regex.Compile(pattern, r, at); ASSERT(status = Regex.Ok);
+  RETURN Regex.Matches(r, text)
+END Whole;
+
+PROCEDURE Inside(pattern, text: STRING): BOOLEAN;
+VAR r: Regex.Program; at, status: INTEGER;
+BEGIN
+  status := Regex.Compile(pattern, r, at); ASSERT(status = Regex.Ok);
+  RETURN Regex.Contains(r, text)
+END Inside;
+
+PROCEDURE AnyCase(pattern, text: STRING): BOOLEAN;
+VAR r: Regex.Program; at, status: INTEGER;
+BEGIN
+  status := Regex.CompileAnyCase(pattern, r, at); ASSERT((status = Regex.Ok) & (at = -1));
+  RETURN Regex.Matches(r, text)
+END AnyCase;
+
+PROCEDURE Repeated(s: STRING; count: INTEGER): STRING;
+VAR result: STRING;
+BEGIN
+  ASSERT(Text.Repeat(s, count, result));
+  RETURN result
+END Repeated;
+
+PROCEDURE Errors();
+VAR i: INTEGER; letters: STRING;
+BEGIN
+  ASSERT(Syntax("(ab", 0)); ASSERT(Syntax("x(a(b)", 1)); ASSERT(Syntax("ab)", 2)); ASSERT(Syntax(")", 0));
+  ASSERT(Syntax("ab\\", 2)); ASSERT(Syntax("a\\q", 1)); ASSERT(Syntax("a\\é", 1)); ASSERT(Syntax("\\\n", 0));
+  ASSERT(Syntax("a[bc", 1)); ASSERT(Syntax("[]", 0)); ASSERT(Syntax("[^]", 0)); ASSERT(Syntax("[a-", 0));
+  ASSERT(Syntax("[z-a]", 1)); ASSERT(Syntax("[xz-a]", 2)); ASSERT(Syntax("[\\d-x]", 1)); ASSERT(Syntax("[a-\\d]", 1));
+  ASSERT(Syntax("[a\\", 2)); ASSERT(Syntax("[\\q]", 1));
+  ASSERT(Syntax("*a", 0)); ASSERT(Syntax("a|+", 2)); ASSERT(Syntax("(?", 0)); ASSERT(Syntax("(?)", 0)); ASSERT(Syntax("(*)", 1));
+  ASSERT(Syntax("a**", 2)); ASSERT(Syntax("a*??", 3)); ASSERT(Syntax("a{2}{3}", 4)); ASSERT(Syntax("^*", 1)); ASSERT(Syntax("\\b+", 2));
+  ASSERT(Syntax("{", 0)); ASSERT(Syntax("a{", 1)); ASSERT(Syntax("a{}", 1)); ASSERT(Syntax("a{,3}", 1)); ASSERT(Syntax("a{1", 1));
+  ASSERT(Syntax("a{1,", 1)); ASSERT(Syntax("a{1,x}", 1)); ASSERT(Syntax("a{3,2}", 1)); ASSERT(Syntax("a{-1}", 1));
+  ASSERT(Unsupported("a(?=b)", 1)); ASSERT(Unsupported("(?!b)", 0)); ASSERT(Unsupported("ab(?<=b)", 2)); ASSERT(Unsupported("(?<!b)", 0));
+  ASSERT(Unsupported("(?P<n>a)", 0)); ASSERT(Unsupported("(?P=n)", 0)); ASSERT(Unsupported("(?i)a", 0)); ASSERT(Unsupported("(?>a)", 0));
+  ASSERT(Unsupported("(a)\\1", 3)); ASSERT(Unsupported("é(a)(?:b\\2)", 8)); ASSERT(Unsupported("\\0", 0)); ASSERT(Unsupported("[\\1]", 1));
+  ASSERT(Unsupported("a*+", 2)); ASSERT(Unsupported("a{2}+", 4)); ASSERT(Unsupported("[a\\b]", 2)); ASSERT(Unsupported("[[:alpha:]]", 1));
+  letters := "AZzGpPxukKNRQE";
+  FOR i := 0 TO LEN(letters) - 1 DO ASSERT(Unsupported("a\\" + STR(letters[i]), 1)) END;
+  (* The first fault wins. *)
+  ASSERT(Unsupported("(?=a)(", 0)); ASSERT(Syntax("a**(?=a)", 2));
+  ASSERT(Regex.Explain("a)") = "no group is open here, at position 1");
+  ASSERT(Regex.Explain("a") = "the pattern is valid");
+  FOR i := -1 TO 5 DO ASSERT(LEN(Regex.Describe(i)) > 0) END;
+  ASSERT(Regex.Describe(Regex.Syntax) # Regex.Describe(Regex.Unsupported)); ASSERT(Regex.Describe(5) = "unknown status")
+END Errors;
+
+PROCEDURE Limits();
+VAR options: Regex.Options; r: Regex.Program; m: Regex.Match; at: INTEGER;
+BEGIN
+  (* Pattern length. *)
+  ASSERT(Whole(Repeated("ab", 2047) + "a", Repeated("ab", 2047) + "a"));
+  ASSERT(TooLarge(Repeated("[a]", 1365) + "aa", 4096)); ASSERT(Whole("[" + Repeated("a", 4094) + "]", "a"));
+  (* Matcher size: 4095 scalars and the final state. *)
+  ASSERT(Whole("a{4095}", Repeated("a", 4095))); ASSERT(~Whole("a{4095}", Repeated("a", 4094)));
+  ASSERT(TooLarge("a{4096}", 1)); ASSERT(TooLarge(Repeated("a", 4096), 4095)); ASSERT(TooLarge("ba{4095}", 1));
+  ASSERT(TooLarge("a{4097}", 1)); ASSERT(TooLarge("a{99999999999999999999}", 1)); ASSERT(TooLarge("a{1,99999999999999999999}", 1));
+  ASSERT(TooLarge("a{100}|b{4000}", 6)); ASSERT(TooLarge("(a{4094})", 0));
+  (* Groups and nesting have no limit of their own. *)
+  ASSERT(Regex.Compile(Repeated("(a)", 1000) + "(b)", r, at) = Regex.Ok); ASSERT(Regex.Groups(r) = 1001);
+  ASSERT(Regex.MatchWhole(r, Repeated("a", 1000) + "b", m)); ASSERT((Regex.Group(m, 1000) = "a") & (Regex.Group(m, 1001) = "b"));
+  ASSERT(Whole(Repeated("(?:", 1000) + "a" + Repeated(")", 1000), "a")); ASSERT(Syntax(Repeated("(", 1000), 999));
+  (* The program sets other limits, and none is above the most. *)
+  Regex.Defaults(options); options.maxPattern := 3; options.maxStates := 5;
+  ASSERT((Regex.CompileWith("abcd", options, r, at) = Regex.TooLarge) & (at = 3)); ASSERT(Regex.CompileWith("abc", options, r, at) = Regex.Ok);
+  ASSERT((Regex.CompileWith("ab+", options, r, at) = Regex.Ok) & Regex.Matches(r, "abb")); options.maxPattern := 100;
+  ASSERT(Regex.CompileWith("a{4}", options, r, at) = Regex.Ok); ASSERT((Regex.CompileWith("a{5}", options, r, at) = Regex.TooLarge) & (at = 1));
+  options.maxPattern := Regex.Unlimited; options.maxStates := Regex.Unlimited;
+  ASSERT(Regex.CompileWith(Repeated("a", 20000) + "(b)", options, r, at) = Regex.Ok); ASSERT(Regex.MatchWhole(r, Repeated("a", 20000) + "b", m));
+  ASSERT(Regex.Group(m, 1) = "b"); ASSERT(~Regex.Matches(r, Repeated("a", 20000)));
+  ASSERT((Regex.CompileWith("a{65536}", options, r, at) = Regex.TooLarge) & (at = 1)); ASSERT(Regex.CompileWith("a{65535}", options, r, at) = Regex.Ok);
+  ASSERT((Regex.CompileWith(Repeated("a", 65537), options, r, at) = Regex.TooLarge) & (at = 65536));
+  options.maxPattern := -1; ASSERT((Regex.CompileWith("", options, r, at) = Regex.TooLarge) & Regex.Matches(r, Repeated("a", 65535)))
+END Limits;
+
+PROCEDURE Syntaxes();
+VAR nul: STRING;
+BEGIN
+  ASSERT(Whole("", "")); ASSERT(~Whole("", "a")); ASSERT(Whole("a|", "")); ASSERT(Whole("()", "")); ASSERT(Whole("|a", "a"));
+  ASSERT(Whole("a|ab", "ab"));
+  ASSERT(Whole("\\n\\r\\t", "\n\r\t")); ASSERT(Whole("\\.\\*\\ \\_\\/\\~", ".* _/~")); ASSERT(Whole("]}-", "]}-"));
+  ASSERT(Whole("[]a]+", "a]")); ASSERT(Whole("[^]a]", "b")); ASSERT(~Whole("[^]a]", "]")); ASSERT(Whole("[a-]+", "a-")); ASSERT(Whole("[-a]+", "a-"));
+  ASSERT(Whole("[a^]+", "^a")); ASSERT(Whole("[\\d-]+", "1-")); ASSERT(Whole("[.]", ".")); ASSERT(~Whole("[.]", "a")); ASSERT(Whole("[\\]\\\\]+", "\\]"));
+  ASSERT(~Whole("[^\\d\\D]", "a")); ASSERT(Whole("[\\d\\D]", "\n"));
+  ASSERT(Whole("[a-fb-c]", "e")); ASSERT(Whole("[^a-fb-c]", "g")); ASSERT(~Whole("[^b-ca-f]", "e")); ASSERT(Whole("[a-cd-f]+", "abcdef"));
+  ASSERT(~Whole(".", "\n")); ASSERT(Whole(".", "\r")); ASSERT(Whole("[^a]", "\n"));
+  (* The six sets are ASCII. *)
+  ASSERT(Whole("\\d\\d", "09")); ASSERT(~Whole("\\d", "٣")); ASSERT(Whole("\\D", "٣")); ASSERT(~Whole("\\d", "/")); ASSERT(~Whole("\\d", ":"));
+  ASSERT(Whole("\\w+", "azAZ09_")); ASSERT(~Whole("\\w", "é")); ASSERT(Whole("\\W", "é")); ASSERT(~Whole("\\w", "`"));
+  ASSERT(Whole("\\s+", " \t\n\r\u{B}\u{C}")); ASSERT(~Whole("\\s", "\u{A0}")); ASSERT(Whole("\\S", "\u{A0}")); ASSERT(~Whole("\\s", "\u{8}"));
+  ASSERT(Whole("a{3}", "aaa")); ASSERT(~Whole("a{3}", "aa")); ASSERT(~Whole("a{2,3}", "aaaa")); ASSERT(Whole("a{2,}", "aaaa")); ASSERT(~Whole("a{2,}", "a"));
+  ASSERT(Whole("a{0}", "")); ASSERT(~Whole("a{0}", "a")); ASSERT(Whole("(?:a{0,2}){2}", "aaaa"));
+  (* Scalars, not bytes: every kind of width, both ends of the range, and zero. *)
+  ASSERT(Whole(".", "\u{1F600}")); ASSERT(Whole("[\u{1F600}-\u{1F64F}]", "\u{1F601}")); ASSERT(~Whole("[\u{1F600}-\u{1F64F}]", "\u{1F650}"));
+  ASSERT(Whole("[^a]", "\u{10FFFF}")); ASSERT(Whole("[^\u{D7FF}]", "\u{E000}")); ASSERT(Whole("[^\u{E000}]", "\u{D7FF}")); ASSERT(~Whole("[^\u{E000}]", "\u{E000}"));
+  ASSERT(Whole("[\u{D7FF}-\u{E000}]+", "\u{D7FF}\u{E000}")); ASSERT(~Whole("[^\u{D7FF}-\u{E000}]", "\u{E000}"));
+  nul := "\0"; ASSERT(Whole(nul, nul)); ASSERT(Whole(".", nul)); ASSERT(Whole("[^a]", nul)); ASSERT(~Whole("[^" + nul + "]", nul));
+  (* $ is the end of the text only, so a check of a whole line cannot let a line feed through. *)
+  ASSERT(Inside("^\\d+$", "12")); ASSERT(~Inside("^\\d+$", "12\n")); ASSERT(~Inside("^b", "a\nb"));
+  ASSERT(Whole("\\B", "")); ASSERT(~Whole("\\b", ""));
+  ASSERT(Regex.Escaped("a.b\\*") = "a\\.b\\\\\\*");
+  ASSERT(Whole(Regex.Escaped("\\.+*?()|[]{}^$ -é/\n"), "\\.+*?()|[]{}^$ -é/\n")); ASSERT(Regex.Escaped("") = "")
+END Syntaxes;
+
+PROCEDURE Cases();
+VAR r: Regex.Program; at: INTEGER; s: STRING;
+BEGIN
+  ASSERT(AnyCase("aZmq", "AzMq")); ASSERT(AnyCase("AzMQ", "aZmq")); ASSERT(~Whole("a", "A"));
+  (* The neighbours of the letters do not fold. *)
+  ASSERT(~AnyCase("@", "`")); ASSERT(~AnyCase("`", "@")); ASSERT(~AnyCase("\\[", "{")); ASSERT(~AnyCase("\\{", "["));
+  ASSERT(~AnyCase("[@[]", "`")); ASSERT(~AnyCase("[`{]", "@"));
+  ASSERT(~AnyCase("[^a]", "A")); ASSERT(~AnyCase("[^A]", "a")); ASSERT(AnyCase("[^a]", "B")); ASSERT(~AnyCase("[^b-d]", "C"));
+  (* Y-b holds Y, Z and a, b, so it also holds y, z and A, B. *)
+  ASSERT(AnyCase("[Y-b]+", "YZabyzAB_`")); ASSERT(~AnyCase("[Y-b]", "c")); ASSERT(~AnyCase("[Y-b]", "X")); ASSERT(~AnyCase("[^Y-b]", "A"));
+  ASSERT(AnyCase("\\w\\W\\d\\D", "A-1a"));
+  (* Only ASCII letters fold: not e acute, the Kelvin sign or the long s. *)
+  ASSERT(AnyCase("é", "é") & ~AnyCase("é", "É") & ~AnyCase("[é]", "É") & AnyCase("[^é]", "É"));
+  ASSERT(~AnyCase("k", "\u{212A}") & ~AnyCase("[k]", "\u{212A}") & ~AnyCase("s", "\u{17F}") & AnyCase("[^s]", "\u{17F}"));
+  ASSERT(AnyCase(Regex.Escaped("A.b*[C]"), "a.B*[c]")); ASSERT(~AnyCase(Regex.Escaped("A.b"), "axb"));
+  ASSERT(Regex.CompileAnyCase("(\\w)x", r, at) = Regex.Ok); ASSERT(Regex.Replace(r, "aXBx", "$1", s) = Regex.Ok); ASSERT(s = "aB");
+  ASSERT(Regex.CompileAnyCase("ab(", r, at) = Regex.Syntax); ASSERT((at = 2) & Regex.Matches(r, "AX"));
+  ASSERT(AnyCase("[" + Repeated("aC", 2047) + "]", "c")); ASSERT(AnyCase(Repeated("[ac]", 1000), Repeated("C", 1000)))
+END Cases;
+
+PROCEDURE Finding();
+VAR r, copy, never: Regex.Program; m, old, none: Regex.Match; at, start, count, n: INTEGER;
+BEGIN
+  ASSERT(Regex.Compile("(a)|(b+)(c)?", r, at) = Regex.Ok);
+  ASSERT(Regex.Find(r, "xéabbc", 0, m)); ASSERT((m.start = 2) & (m.count = 1) & (Regex.Group(m, 1) = "a"));
+  ASSERT(Regex.Group(m, 2) = ""); start := 7; count := 8;
+  ASSERT(~Regex.Span(m, 2, start, count)); ASSERT((start = 7) & (count = 8));
+  ASSERT(~Regex.Span(m, 4, start, count)); ASSERT(~Regex.Span(m, -1, start, count)); ASSERT((start = 7) & (count = 8));
+  ASSERT(Regex.FindNext(r, m)); ASSERT((m.start = 3) & (m.count = 3) & (Regex.Group(m, 0) = "bbc"));
+  ASSERT(Regex.Span(m, 3, start, count)); ASSERT((start = 5) & (count = 1));
+  (* No match leaves m as it was, and asking again gives the same answer. *)
+  ASSERT(~Regex.FindNext(r, m)); ASSERT(~Regex.FindNext(r, m)); ASSERT(~Regex.Find(r, "xyz", 0, m)); ASSERT(~Regex.MatchWhole(r, "bbx", m));
+  ASSERT((m.start = 3) & (m.count = 3) & (Regex.Group(m, 0) = "bbc"));
+  (* From is a position in the whole text, so ^ and \b still see what is before it. *)
+  ASSERT(~Regex.Find(r, "abc", -1, m)); ASSERT(~Regex.Find(r, "abc", 4, m)); ASSERT(~Regex.Find(r, "abc", 3, m));
+  ASSERT(Regex.Find(r, "ab", 1, m)); ASSERT((m.start = 1) & (Regex.Group(m, 0) = "b"));
+  ASSERT(Regex.Compile("^b|\\bc", r, at) = Regex.Ok); ASSERT(~Regex.Find(r, "abc", 1, m)); ASSERT(Regex.Find(r, "a c", 1, m)); ASSERT(m.start = 2);
+  (* Empty matches: each position once, and the end. *)
+  ASSERT(Regex.Compile("a*", r, at) = Regex.Ok); n := 0; ASSERT(Regex.Find(r, "baac", 0, m));
+  REPEAT
+    CASE n OF
+      0: ASSERT((m.start = 0) & (m.count = 0))
+    | 1: ASSERT((m.start = 1) & (m.count = 2))
+    | 2: ASSERT((m.start = 3) & (m.count = 0))
+    | 3: ASSERT((m.start = 4) & (m.count = 0))
+    END;
+    INC(n)
+  UNTIL ~Regex.FindNext(r, m);
+  ASSERT(n = 4); ASSERT(Regex.Find(r, "", 0, m)); ASSERT((m.start = 0) & (m.count = 0));
+  (* Programs and matches are values: a copy keeps working when the original changes. *)
+  ASSERT(Regex.Compile("(x)(y)", r, at) = Regex.Ok); copy := r; ASSERT(Regex.Find(copy, "xy", 0, m)); old := m;
+  ASSERT(Regex.Compile("z", r, at) = Regex.Ok); ASSERT(Regex.Find(r, "z", 0, m));
+  ASSERT(Regex.Matches(copy, "xy") & ~Regex.Matches(copy, "z") & Regex.Matches(r, "z")); ASSERT(Regex.Group(old, 2) = "y");
+  (* A program that was never compiled matches nothing, not even the empty text. *)
+  ASSERT(~Regex.Matches(never, "") & ~Regex.Contains(never, "") & ~Regex.Find(never, "a", 0, m) & (Regex.Groups(never) = 0));
+  ASSERT(~Regex.MatchWhole(never, "", m)); ASSERT(~Regex.FindNext(r, none)); ASSERT(~Regex.Span(none, 0, start, count));
+  (* Leftmost first: the earlier alternative wins even when a later one is longer. *)
+  ASSERT(Regex.Compile("a|ab", r, at) = Regex.Ok); ASSERT(Regex.Find(r, "ab", 0, m)); ASSERT(m.count = 1);
+  ASSERT(Regex.MatchWhole(r, "ab", m)); ASSERT(m.count = 2)
+END Finding;
+
+PROCEDURE Naming();
+VAR r, never: Regex.Program; m, old: Regex.Match; at, i, start, count: INTEGER; s, all: STRING;
+
+  PROCEDURE Refused(with: STRING): BOOLEAN;
+  VAR s: STRING; status: INTEGER;
+  BEGIN
+    s := "kept"; status := Regex.Replace(r, "no match here", with, s);
+    RETURN (status = Regex.BadReplacement) & (s = "kept")
+  END Refused;
+
+BEGIN
+  (* Named and other groups are counted together, from the left. *)
+  ASSERT(Regex.Compile("(?<year>\\d+)-(\\d+)(?:-)(?<day>(?<_1>\\d)\\d)?", r, at) = Regex.Ok); ASSERT((at = -1) & (Regex.Groups(r) = 4));
+  ASSERT(Regex.GroupIndex(r, "year") = 1); ASSERT(Regex.GroupIndex(r, "day") = 3); ASSERT(Regex.GroupIndex(r, "_1") = 4);
+  ASSERT(Regex.Find(r, "on 2026-12-26", 0, m)); ASSERT(Regex.GroupNamed(m, "year") = "2026"); ASSERT(Regex.GroupNamed(m, "day") = "26");
+  ASSERT((Regex.GroupNamed(m, "_1") = "2") & (Regex.Group(m, 2) = "12") & (Regex.Group(m, 1) = "2026"));
+  ASSERT(Regex.Span(m, Regex.GroupIndex(r, "day"), start, count)); ASSERT((start = 11) & (count = 2));
+  (* A name has to be exactly right. An unnamed group cannot be found by an empty name. *)
+  ASSERT(Regex.GroupIndex(r, "") = -1); ASSERT(Regex.GroupIndex(r, "yea") = -1); ASSERT(Regex.GroupIndex(r, "years") = -1); ASSERT(Regex.GroupIndex(r, "Year") = -1);
+  ASSERT(Regex.GroupIndex(r, "year,") = -1); ASSERT(Regex.GroupIndex(r, ",") = -1); ASSERT(Regex.GroupIndex(r, "1") = -1);
+  start := 7; count := 8; ASSERT(~Regex.Span(m, Regex.GroupIndex(r, "month"), start, count)); ASSERT((start = 7) & (count = 8));
+  ASSERT((Regex.GroupIndex(never, "year") = -1) & (Regex.GroupIndex(never, "") = -1));
+  (* A named group that took no part gives "", like any other. *)
+  ASSERT(Regex.Find(r, "1-2-", 0, m)); ASSERT(Regex.GroupNamed(m, "day") = ""); ASSERT(~Regex.Span(m, 3, start, count));
+  (* A match keeps the names of the program it came from. *)
+  old := m; ASSERT(Regex.Compile("(x)(?<year>y)", r, at) = Regex.Ok); ASSERT(Regex.GroupNamed(old, "year") = "1");
+  ASSERT(Regex.Find(r, "xy", 0, m)); ASSERT(Regex.GroupNamed(m, "year") = "y"); ASSERT(Regex.GroupNamed(old, "year") = "1");
+  (* Names in a replacement. *)
+  ASSERT(Regex.Replace(r, "axyb", "${year}$1${1}${2}$$", s) = Regex.Ok); ASSERT(s = "ayxxy$b");
+  ASSERT(Refused("$year")); ASSERT(Refused("${yea}")); ASSERT(Refused("${years}")); ASSERT(Refused("${Year}")); ASSERT(Refused("${year"));
+  ASSERT(Refused("${}")); ASSERT(Refused("${ year}")); ASSERT(Refused("${year }")); ASSERT(Refused("${1year}")); ASSERT(Refused("${,}"));
+  ASSERT(Regex.Replace(never, "abc", "${year}", s) = Regex.BadReplacement);
+  (* Which names are allowed. The fault is at the first character that is wrong, or at the group if the > is missing. *)
+  ASSERT(Whole("(?<a>x)(?<B>x)(?<_>x)(?<a1_Z>x)(?<__9>x)", "xxxxx")); ASSERT(Whole("(?<a>)", "")); ASSERT(Whole("(?:(?<n>a)|b)+", "ab"));
+  ASSERT(Syntax("a(?<>x)", 4)); ASSERT(Syntax("(?<1a>x)", 3)); ASSERT(Syntax("(?<a b>x)", 4)); ASSERT(Syntax("(?<a-b>x)", 4)); ASSERT(Syntax("(?<é>x)", 3));
+  ASSERT(Syntax("(?<aé>x)", 4)); ASSERT(Syntax("(?<a,>x)", 4)); ASSERT(Syntax("(?<a)", 4)); ASSERT(Syntax("a(?<", 1)); ASSERT(Syntax("a(?<ab", 1)); ASSERT(Syntax("a(?<ab>", 1));
+  ASSERT(Syntax("(?<n>a)(?<n>b)", 10)); ASSERT(Syntax("(?<n>a(?<n>b))", 9)); ASSERT(Syntax("(?<n>a)|(?<n>b)", 11)); ASSERT(Whole("(?<n>a)(?<N>b)(?<nn>c)", "abc"));
+  ASSERT(Regex.Explain("(?<n>a)(?<n>b)") = "another group already has this name, at position 10");
+  ASSERT(Regex.Explain("(?<1>a)") = "a group name is an ASCII letter or _, then letters, digits or _, and ends with >, at position 3");
+  ASSERT(Regex.Explain("(?<n") = "the group name is never closed, at position 0");
+  ASSERT(Regex.Explain("(?P<name>x)") = "a named group is written (?<name>x), without the P, at position 0");
+  ASSERT(Regex.Explain("(?<=a)") = "lookahead and lookbehind are not supported, at position 0"); ASSERT(Regex.Explain("(?<!a)") = Regex.Explain("(?=a)"));
+  ASSERT(Regex.Explain("(?i)a") = "inline flags are not supported; CompileWith takes options, at position 0");
+  (* Case never matters less in a name than elsewhere: names are exact even when case is ignored. *)
+  ASSERT(Regex.CompileAnyCase("(?<n>a)(?<N>b)", r, at) = Regex.Ok); ASSERT((Regex.GroupIndex(r, "n") = 1) & (Regex.GroupIndex(r, "N") = 2));
+  (* Many names, and a name as long as the pattern allows. *)
+  FOR i := 1 TO 64 DO all := all + ("(?<g" + Text.FromInt(i) + ">a)") END;
+  ASSERT(Regex.Compile(all, r, at) = Regex.Ok); ASSERT(Regex.MatchWhole(r, Repeated("a", 64), m));
+  FOR i := 1 TO 64 DO s := "g" + Text.FromInt(i); ASSERT((Regex.GroupIndex(r, s) = i) & (Regex.GroupNamed(m, s) = "a")) END;
+  ASSERT(Regex.Compile(all + "(?<g65>a)", r, at) = Regex.Ok); ASSERT(Regex.GroupIndex(r, "g65") = 65);
+  s := Repeated("n", 4090); ASSERT(Regex.Compile("(?<" + s + ">a)", r, at) = Regex.Ok); ASSERT(Regex.GroupIndex(r, s) = 1);
+  ASSERT(Regex.Find(r, "ba", 0, m)); ASSERT(Regex.GroupNamed(m, s) = "a"); ASSERT(Regex.Replace(r, "ba", "${" + s + "}!", all) = Regex.Ok); ASSERT(all = "ba!");
+  ASSERT(TooLarge("(?<" + s + "n>a)", 4096))
+END Naming;
+
+(* The first match of a pattern in line mode, as start:count, or - when there is none. *)
+PROCEDURE OnLine(pattern, text: STRING; from: INTEGER): STRING;
+VAR r: Regex.Program; options: Regex.Options; m: Regex.Match; at: INTEGER; s: STRING;
+BEGIN
+  Regex.Defaults(options); options.lines := TRUE; ASSERT(Regex.CompileWith(pattern, options, r, at) = Regex.Ok); ASSERT(at = -1);
+  s := "-"; IF Regex.Find(r, text, from, m) THEN s := Text.FromInt(m.start) + ":" + Text.FromInt(m.count) END;
+  RETURN s
+END OnLine;
+
+PROCEDURE Lines();
+VAR r: Regex.Program; options: Regex.Options; m: Regex.Match; at: INTEGER; s, piece: STRING; pieces: Regex.Pieces;
+BEGIN
+  options.anyCase := TRUE; options.lines := TRUE; Regex.Defaults(options); ASSERT(~options.anyCase & ~options.lines);
+  (* With the defaults CompileWith is Compile. *)
+  ASSERT(Regex.CompileWith("^b$", options, r, at) = Regex.Ok); ASSERT(Regex.Matches(r, "b") & ~Regex.Matches(r, "B") & ~Regex.Contains(r, "a\nb\nc"));
+  ASSERT(OnLine("^b$", "a\nb\nc", 0) = "2:1"); ASSERT(OnLine("^a", "a\nb", 0) = "0:1"); ASSERT(OnLine("b$", "a\nb", 0) = "2:1"); ASSERT(OnLine("^b", "ab", 0) = "-");
+  ASSERT(OnLine("a$", "ab", 0) = "-"); ASSERT(OnLine("^$", "", 0) = "0:0"); ASSERT(OnLine("a$\\n^b", "a\nb", 0) = "0:3"); ASSERT(OnLine("a^b", "ab", 0) = "-");
+  (* A text that ends in a line feed has an empty last line after it. *)
+  ASSERT(OnLine("a$", "a\n", 0) = "0:1"); ASSERT(OnLine("^$", "a\n", 0) = "2:0"); ASSERT(OnLine("^$", "a\n\nb", 0) = "2:0"); ASSERT(OnLine("^$", "a\nb", 0) = "-");
+  (* From is a place in the text, not the start of a line. *)
+  ASSERT(OnLine("^", "ab\nc", 1) = "3:0"); ASSERT(OnLine("^", "ab\nc", 3) = "3:0");
+  (* Only the line feed counts, so a carriage return belongs to its line. *)
+  ASSERT(OnLine("a$", "a\r\nb", 0) = "-"); ASSERT(OnLine("a\\r?$", "a\r\nb", 0) = "0:2"); ASSERT(OnLine("^b", "a\r\nb", 0) = "3:1");
+  ASSERT(OnLine("^b", "a\rb", 0) = "-"); ASSERT(OnLine("^b", "a\u{2028}b", 0) = "-"); ASSERT(OnLine("^b", "a\u{85}b", 0) = "-"); ASSERT(OnLine("^b", "a\u{C}b", 0) = "-");
+  (* The dot and Matches do not change. *)
+  ASSERT(OnLine(".+", "ab\nc", 0) = "0:2"); options.lines := TRUE; ASSERT(Regex.CompileWith("^(?<word>\\w*)$", options, r, at) = Regex.Ok);
+  ASSERT(~Regex.Matches(r, "ab\nc") & Regex.Matches(r, "ab") & ~Regex.Matches(r, "ab\n") & ~Regex.MatchWhole(r, "ab\nc", m) & Regex.Contains(r, "-\nc"));
+  ASSERT(Regex.Replace(r, "ab\n\nc d\ne\n", "<${word}>", s) = Regex.Ok); ASSERT(s = "<ab>\n<>\nc d\n<e>\n<>");
+  (* Both options together. *)
+  options.anyCase := TRUE; ASSERT(Regex.CompileWith("^x", options, r, at) = Regex.Ok); ASSERT(Regex.Replace(r, "xx\nXx\n x", "-", s) = Regex.Ok); ASSERT(s = "-x\n-x\n x");
+  ASSERT(Regex.CompileWith("$\\n", options, r, at) = Regex.Ok); Regex.Split(r, "a\n\nb", pieces); s := "";
+  WHILE Regex.NextPiece(pieces, piece) DO s := s + (piece + "|") END; ASSERT(s = "a||b|");
+  (* A failure leaves the program alone here too. *)
+  ASSERT((Regex.CompileWith("a(", options, r, at) = Regex.Syntax) & (at = 1) & Regex.Contains(r, "\n"))
+END Lines;
+
+PROCEDURE Changing();
+VAR options: Regex.Options; r, never: Regex.Program; at: INTEGER; s: STRING;
+
+  PROCEDURE Refused(with: STRING): BOOLEAN;
+  VAR s: STRING; status: INTEGER;
+  BEGIN
+    s := "kept"; status := Regex.Replace(r, "no match here", with, s);
+    RETURN (status = Regex.BadReplacement) & (s = "kept")
+  END Refused;
+
+BEGIN
+  ASSERT(Regex.Compile("(\\w)(=)?", r, at) = Regex.Ok);
+  ASSERT(Regex.Replace(r, "a=b", "[$1$2${2}$$1$0]", s) = Regex.Ok); ASSERT(s = "[a==$1a=][b$1b]");
+  ASSERT(Regex.Replace(r, "--", "$1", s) = Regex.Ok); ASSERT(s = "--"); ASSERT(Regex.Replace(r, "", "$1", s) = Regex.Ok); ASSERT(s = "");
+  s := "ab"; ASSERT(Regex.Replace(r, s, "", s) = Regex.Ok); ASSERT(s = "");
+  ASSERT(Refused("$")); ASSERT(Refused("$x")); ASSERT(Refused("$3")); ASSERT(Refused("$10")); ASSERT(Refused("${3}")); ASSERT(Refused("${1"));
+  ASSERT(Refused("${}")); ASSERT(Refused("${99999999999999999999}")); ASSERT(Refused("ok $1 $"));
+  ASSERT(Regex.Compile("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", r, at) = Regex.Ok);
+  ASSERT(Regex.Replace(r, "abcdefghij", "${10}$9", s) = Regex.Ok); ASSERT(s = "ji");
+  ASSERT(Regex.Compile("x*", r, at) = Regex.Ok); ASSERT(Regex.Replace(r, "axb", "-", s) = Regex.Ok); ASSERT(s = "-a--b-");
+  ASSERT(Regex.Replace(never, "abc", "x", s) = Regex.Ok); ASSERT(s = "abc");
+  (* The limit on the result counts bytes. *)
+  Regex.Defaults(options); options.maxResultBytes := 9; ASSERT(Regex.CompileWith("a", options, r, at) = Regex.Ok); s := "kept";
+  ASSERT(Regex.Replace(r, "aab", "\u{1F600}", s) = Regex.Ok); ASSERT(LEN(s) = 3); ASSERT(Regex.Replace(r, "aabb", "\u{1F600}", s) = Regex.TooLarge);
+  ASSERT(LEN(s) = 3); options.maxResultBytes := -1; ASSERT(Regex.CompileWith("a", options, r, at) = Regex.Ok);
+  ASSERT(Regex.Replace(r, "b", "", s) = Regex.TooLarge); ASSERT(Regex.Replace(r, "", "", s) = Regex.Ok)
+END Changing;
+
+(* After more reading than the text is long, the matches come from marks. They have to be the same, also in a copy and with another program. *)
+PROCEDURE Marking();
+VAR r, other: Regex.Program; m, copy: Regex.Match; at, n, i, seed: INTEGER; s, piece, wanted: STRING; pieces: Regex.Pieces;
+BEGIN
+  ASSERT(Regex.Compile("a*b|(a)(c)?", r, at) = Regex.Ok); s := Repeated("aaac", 250);
+  ASSERT(Regex.Find(r, s, 0, m)); n := 1;
+  WHILE n < 700 DO   (* long enough that the text is marked *)
+    ASSERT(Regex.FindNext(r, m)); INC(n); i := (n - 1) DIV 3 * 4 + (n - 1) MOD 3; ASSERT(m.start = i);
+    IF n MOD 3 = 0 THEN ASSERT((m.count = 2) & (Regex.Group(m, 2) = "c")) ELSE ASSERT((m.count = 1) & (Regex.Group(m, 2) = "")) END
+  END;
+  copy := m; WHILE Regex.FindNext(r, m) DO INC(n) END; ASSERT(n = 750); ASSERT((m.start = 998) & (Regex.Group(m, 0) = "ac"));
+  ASSERT(copy.start = 932); ASSERT(Regex.Compile("a(c)x", other, at) = Regex.Ok); ASSERT(~Regex.FindNext(other, copy)); ASSERT(copy.start = 932);
+  ASSERT(Regex.Compile("a(a)a", other, at) = Regex.Ok); ASSERT(Regex.FindNext(other, copy)); ASSERT((copy.start = 936) & (Regex.Group(copy, 1) = "a"));
+  ASSERT(Regex.FindNext(r, copy)); ASSERT((copy.start = 940) & (copy.count = 1));
+  (* Each search for this one reads the whole text, so it is marked after a few matches. *)
+  ASSERT(Regex.Compile("a[^!]*!|(a)", r, at) = Regex.Ok); ASSERT(Regex.Find(r, s, 0, m)); FOR i := 1 TO 5 DO ASSERT(Regex.FindNext(r, m)) END; ASSERT(m.start = 6);
+  copy := m; ASSERT(Regex.Compile("[^b]*b|c(a)a", other, at) = Regex.Ok); ASSERT(Regex.FindNext(other, copy)); ASSERT((copy.start = 7) & (Regex.Group(copy, 1) = "a"));
+  copy := m; ASSERT(Regex.Compile("ac(b)", other, at) = Regex.Ok); ASSERT(~Regex.FindNext(other, copy)); ASSERT(copy.start = 6);
+  ASSERT(Regex.Compile("a*b|(a)(c)?", r, at) = Regex.Ok);
+  ASSERT(Regex.Replace(r, s, "$1", piece) = Regex.Ok); ASSERT(piece = Repeated("aaa", 250));
+  n := 0; Regex.Split(r, s + "bx", pieces); WHILE Regex.NextPiece(pieces, piece) DO INC(n) END; ASSERT((n = 752) & (piece = "x"));
+  (* A text without a period: which alternative it is depends on the character after the a, everywhere. *)
+  ASSERT(Regex.Compile("a[^!]*!|(a)b|a(c)", r, at) = Regex.Ok); s := ""; seed := 1;
+  FOR i := 1 TO 3000 DO
+    seed := (seed * 1103 + 12345) MOD 65536; IF ODD(seed DIV 64) THEN s := s + "ab"; wanted := wanted + "a" ELSE s := s + "ac"; wanted := wanted + "c" END
+  END;
+  ASSERT(Regex.Replace(r, s, "$1$2", piece) = Regex.Ok); ASSERT(piece = wanted);
+  (* One long match, whose groups end in different parts of it. *)
+  ASSERT(Regex.Compile("(.*)-(.*)-(.*)", r, at) = Regex.Ok); s := Repeated("x", 100); ASSERT(Regex.MatchWhole(r, "-" + s + "-" + s + "y-" + s + "z", m));
+  ASSERT((Regex.Group(m, 1) = "-" + s) & (Regex.Group(m, 2) = s + "y") & (Regex.Group(m, 3) = s + "z"));
+  (* Positions still see what is before and behind them. *)
+  ASSERT(Regex.Compile("[^!]*!|\\ba|a$|^b|(b)\\B", r, at) = Regex.Ok); ASSERT(Regex.Replace(r, "baa aab abba ba", "<$0>", s) = Regex.Ok);
+  ASSERT(s = "<b>aa <a>ab <a><b><b>a <b><a>")
+END Marking;
+
+(* The pieces of a text, joined by a bar. *)
+PROCEDURE Parts(pattern, text: STRING): STRING;
+VAR r: Regex.Program; at: INTEGER; pieces: Regex.Pieces; piece, all: STRING; more: BOOLEAN;
+BEGIN
+  IF LEN(pattern) > 0 THEN ASSERT(Regex.Compile(pattern, r, at) = Regex.Ok) END;
+  Regex.Split(r, text, pieces); more := Regex.NextPiece(pieces, piece); ASSERT(more);
+  WHILE more DO all := all + piece; more := Regex.NextPiece(pieces, piece); IF more THEN all := all + "|" END END;
+  piece := "kept"; ASSERT(~Regex.NextPiece(pieces, piece)); ASSERT(piece = "kept");
+  RETURN all
+END Parts;
+
+PROCEDURE Splitting();
+VAR pieces: Regex.Pieces; piece: STRING;
+BEGIN
+  ASSERT(~Regex.NextPiece(pieces, piece));
+  ASSERT(Parts(",", "a,b") = "a|b"); ASSERT(Parts(",", ",a,,b,") = "|a||b|"); ASSERT(Parts(",", "") = ""); ASSERT(Parts(",", ",") = "|");
+  ASSERT(Parts("(,)|;", "a,b;c") = "a|b|c"); ASSERT(Parts("x*", "axxbc") = "a|b|c"); ASSERT(Parts("()", "abc") = "a|b|c"); ASSERT(Parts("x*", "") = "");
+  ASSERT(Parts("", "abc") = "abc")   (* never compiled *)
+END Splitting;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Errors; Limits; Syntaxes; Finding; Cases; Changing; Marking; Splitting; Naming; Lines;
+  RETURN 0
+END main;
+END Main.

@@ -1,0 +1,22 @@
+MODULE Main;
+IMPORT Regex, Process, Con := IO.Console;
+
+(* One call that must trap, named by the argument. tests/trap-judge.sh runs this once for each and looks at the end. *)
+PROCEDURE main(): INTEGER;
+VAR r: Regex.Program; m, none: Regex.Match; at, status: INTEGER; which, got: STRING;
+BEGIN
+  ASSERT(Process.Argument(0, which) = 0);
+  ASSERT(Regex.Compile("(?<year>\\d+)-(\\d+)", r, at) = Regex.Ok); ASSERT(Regex.Find(r, "2026-12", 0, m));
+  status := Con.PrintLine("before");
+  IF which = "right" THEN got := Regex.GroupNamed(m, "year") + Regex.Group(m, 2)
+  ELSIF which = "wrong-name" THEN got := Regex.GroupNamed(m, "month")
+  ELSIF which = "empty-name" THEN got := Regex.GroupNamed(m, "")
+  ELSIF which = "no-match-name" THEN got := Regex.GroupNamed(none, "year")
+  ELSIF which = "wrong-number" THEN got := Regex.Group(m, 3)
+  ELSIF which = "negative-number" THEN got := Regex.Group(m, -1)
+  ELSIF which = "no-match-number" THEN got := Regex.Group(none, 0)
+  ELSE ASSERT(FALSE) END;
+  status := Con.PrintLine("after " + got);
+  RETURN 0
+END main;
+END Main.
