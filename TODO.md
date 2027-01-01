@@ -28,3 +28,11 @@ Use STRING scalar positions throughout, with −1 for absent diagnostics. Build 
 - [ ] Check empty alternatives explicitly in the grammar. Reject malformed `[z-a]`, unmatched parentheses and a dangling escape. Exercise `(a|aa)*b` on long a-only input with growing lengths and a fixed low work cap. Verify no recursive backtracking, stable memory, no publication on exhaustion and that nested nullable repeats terminate.
 - [ ] Verify both compiler builds with an independent matcher restricted to the same grammar. Measure matching cost separately from compilation. Avoid a mandatory Unicode package by deferring property escapes and case folding.
 - [ ] Propose `"^[a-z]+$"::regex` only after defining build-time diagnostics and version binding. Its result is a callable matcher, potentially a generated procedure over immutable code. Resolve resource errors before promising a BOOLEAN-only callable. No runtime `::`, generic values, stored closures, backreferences or unbounded captures.
+
+## 023 · regex · olog
+
+Filter lines under caller-selected compile and match limits.
+
+Start with Regex.Full on "error" and "error2" against error[0-9]+. Only the second matches. Give Compile a caller-selected instruction, class, depth and source budget in place of the suggested inline ceilings. Accept the measured exact fit, reject one less with position and keep the previous program. Check that WorkLimit never becomes mismatch. No compiler extension is required.
+
+**Oberon Patterns.** Assess preflight and commit with this consumer. Use caller-selected limits for growth and separate portable fixture checks from provider and platform checks.
